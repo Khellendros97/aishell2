@@ -52,10 +52,23 @@ export interface Settings {
   notifyLongTasks: boolean;
   /** 自动录制终端：开启后每个终端会话建立时自动开始录制日志（可手动停止）；旧配置无此字段按关闭 */
   autoRecordTerminal: boolean;
+  /** 全局记录本地/SSH 单行命令并提供历史补全；旧配置无此字段按开启 */
+  commandHistoryEnabled: boolean;
   /** 文件打开方式（双击 explorer/SFTP 文件时生效）；旧配置无此字段按内置编辑器优先 */
   fileOpenMode: 'editor-first' | 'system-first' | 'explorer' | 'ask';
   /** 关闭窗口时最小化到托盘：开启后点关闭按钮隐藏到系统托盘（终端/AI 会话继续运行）；旧配置无此字段按关闭 */
   closeToTray: boolean;
+}
+
+/** 全局命令历史来源；与 Rust command_history.rs 的 kind 字符串对齐。 */
+export type CommandHistoryKind = 'local' | 'ssh';
+
+/** 全局命令历史条目（独立 command-history.json，不随 get_state 全量返回）。 */
+export interface CommandHistoryEntry {
+  command: string;
+  lastUsedAt: number;
+  useCount: number;
+  kind: CommandHistoryKind;
 }
 
 /** MCP 服务全局配置（AppState 顶层字段）—— 与 store.rs McpServiceConfig serde camelCase 对齐。

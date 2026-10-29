@@ -18,6 +18,7 @@ import { TimelineTab } from './TimelineTab';
 import { NoteTab } from './NoteTab';
 import { TunnelTab } from './TunnelTab';
 import { PcapTab } from './PcapTab';
+import { HistoryTab } from './HistoryTab';
 
 export const TAB_TYPES: Record<string, ComponentType<TabProps>> = {
   terminal: TerminalTab,
@@ -31,4 +32,5 @@ export const TAB_TYPES: Record<string, ComponentType<TabProps>> = {
   note: NoteTab,
   tunnel: TunnelTab,
   pcap: PcapTab,
+  history: HistoryTab,
 };

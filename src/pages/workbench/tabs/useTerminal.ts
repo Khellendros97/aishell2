@@ -5,7 +5,8 @@
  * - addQuickCommandModal(「收藏为命令收藏」共享模态,legacy pages/workbench/quickcommand.ts,
  *   供信息栏 / 历史命令抽屉两处复用)。
  * 与后端的接口点(src/api.ts):term_create / term_input / term_resize / term_close、
- * term_record_start / term_record_stop / term_export,事件 term:data:<id> / term:exit:<id>;
+ * term_record_start / term_record_stop / term_export，全局命令历史 command_history_record；
+ * 事件 term:data:<id> / term:exit:<id>;
  * 认证失败识别前缀 SSH_AUTH_FAILED_PREFIX(与 ssh.rs AUTH_FAILED_PREFIX 对齐)。
  *
  * 会话结束(MobaXterm 式)提示条:进程退出/建连失败后在终端底部浮出,提供
@@ -43,7 +44,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import '@xterm/xterm/css/xterm.css';
 
 import {
-  SSH_AUTH_FAILED_PREFIX, SSH_NEED_DEPLOY_KEY_PREFIX, getState, onTermData, onTermExit, openDialog,
+  SSH_AUTH_FAILED_PREFIX, SSH_NEED_DEPLOY_KEY_PREFIX, commandHistoryRecord, getState, onTermData, onTermExit, openDialog,
   saveDialog, sshDeployPublicKey, termClose, termCreate, termExport, termInput, termRecordStart,
   termRecordStop, termResize, timelineBindServer, timelineReport,
   upsertProject,
@@ -58,6 +59,9 @@ import { currentTheme, onThemeChange } from '../../../theme';
 import {
   classifyTerminalLine, TERMINAL_HIGHLIGHT_COLORS, type TerminalHighlightLevel,
 } from './terminal-highlight';
+import {
+  isSensitiveCommandText, isSensitivePromptText, TerminalHistoryCompletion,
+} from './terminal-completion';
 import {
   getActiveTab, tabApis, useWorkbench, wbEvents, wbHandles,
   type Tab, type TerminalApi,
@@ -96,29 +100,30 @@ declare global {
 window.__terms = liveTerms;
 onThemeChange((t) => { liveTerms.forEach((s) => { s.applyTheme(t); }); });
 
-/* ---------- 自动录制终端开关（Settings.autoRecordTerminal，默认关闭） ----------
-   照 shared/notify.ts 的惰性缓存模式：首次使用时经 getState 读取，设置页保存后广播
-   `aishell:data-changed` 失效缓存，后续新建的终端会话即取新值（已建立会话不追溯）。
-   读取失败保持关闭（自动行为宁可不做，也不误写用户磁盘）。 */
+/* ---------- 终端设置缓存（自动录制 / 全局命令历史） ----------
+   首次使用时经 getState 读取，设置页保存后广播 `aishell:data-changed` 失效缓存。
+   自动录制只影响此后新建的会话；命令历史开关在下一次记录/补全查询时生效。 */
 let autoRecordTerminal = false;
-let autoRecordLoaded = false;
-let autoRecordLoading: Promise<void> | null = null;
+let commandHistoryEnabled = true;
+let terminalSettingsLoaded = false;
+let terminalSettingsLoading: Promise<void> | null = null;
 
-async function refreshAutoRecord(): Promise<void> {
+async function refreshTerminalSettings(): Promise<void> {
   try {
     const s = await getState();
     autoRecordTerminal = s.settings.autoRecordTerminal ?? false;
-    autoRecordLoaded = true;
-  } catch { /* 后端未就绪：保持默认关闭，下次建连前再取 */ }
+    commandHistoryEnabled = s.settings.commandHistoryEnabled ?? true;
+    terminalSettingsLoaded = true;
+  } catch { /* 后端未就绪：自动录制保持关闭，历史功能沿用上次值 */ }
 }
 
-function ensureAutoRecordLoaded(): Promise<void> {
-  if (autoRecordLoaded) return Promise.resolve();
-  if (!autoRecordLoading) autoRecordLoading = refreshAutoRecord().finally(() => { autoRecordLoading = null; });
-  return autoRecordLoading;
+function ensureTerminalSettingsLoaded(): Promise<void> {
+  if (terminalSettingsLoaded) return Promise.resolve();
+  if (!terminalSettingsLoading) terminalSettingsLoading = refreshTerminalSettings().finally(() => { terminalSettingsLoading = null; });
+  return terminalSettingsLoading;
 }
 
-window.addEventListener('aishell:data-changed', () => { autoRecordLoaded = false; });
+window.addEventListener('aishell:data-changed', () => { terminalSettingsLoaded = false; });
 
 /** 历史命令：一条已结算命令及其输出（纯文本，剥除 ANSI）。 */
 interface TermBlock {
@@ -313,6 +318,9 @@ class TermSession {
   private searchCaseSensitive = false;
   /** addon-search 结果计数（仅在带 decorations 搜索时回调） */
   private searchSub: { dispose(): void } | null = null;
+  /** 全局历史补全（每会话独立）；CSI 行编辑/反向搜索后暂停到下一次结算。 */
+  private readonly completion: TerminalHistoryCompletion;
+  private completionEligible = true;
   /** 仅 SSH 终端启用语义高亮；decoration 与 marker 成对由 xterm 跟踪滚动/回收。 */
   private readonly highlightsEnabled: boolean;
   private highlightDecos: TermHighlight[] = [];
@@ -384,6 +392,18 @@ class TermSession {
     this.term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, (params) => this.answerDecrqm(params, true));
     this.term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, (params) => this.answerDecrqm(params, false));
     this.term.open(this.host);
+    this.completion = new TerminalHistoryCompletion(this.host, this.term, {
+      getDraft: () => this.typedBuf,
+      getPromptText: () => this.currentBufferLine(),
+      canSuggest: () => this.ready && !this.failed && !this.exited && !this.altMode
+        && this.completionEligible && this.suppressSettle === 0
+        && getActiveTab(useWorkbench.getState())?.id === this.tab.id,
+      isEnabled: async () => {
+        await ensureTerminalSettingsLoaded();
+        return commandHistoryEnabled;
+      },
+      accept: (command) => this.acceptCompletion(command),
+    });
     this.term.onData((data) => this.onUserInput(data));
     if (this.highlightsEnabled) {
       /* 换行前一行已经完整，立即扫描可覆盖大批输出中的每一行；onWriteParsed 再补扫
@@ -440,6 +460,7 @@ class TermSession {
          只拦截 Ctrl+F，其余按键在已结束态仍交给 handleExitBarKey */
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyF') {
         e.preventDefault();
+        this.completion.close();
         this.openSearch();
         return false;
       }
@@ -451,6 +472,10 @@ class TermSession {
       }
       /* 会话已结束:Enter/R/S 三个快捷键交本模块处理(不落终端) */
       if (this.exited || this.failed) return !this.handleExitBarKey(e);
+      if (this.completion.handleKey(e)) {
+        e.preventDefault();
+        return false;
+      }
       if (e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
         e.preventDefault();
         this.copySelection();
@@ -697,6 +722,7 @@ class TermSession {
 
   /** 打开搜索浮层（Ctrl+F / 右键「查找…」）：已有内容时立即重新定位 */
   private openSearch(): void {
+    this.completion.close();
     const bar = this.ensureSearchBar();
     bar.classList.add('open');
     const input = this.searchInput;
@@ -717,9 +743,13 @@ class TermSession {
   }
 
   private onUserInput(data: string): void {
-    if (this.failed || this.exited) return;
+    if (this.failed || this.exited) {
+      this.completion.close();
+      return;
+    }
     if (!this.ready) {
       // 通道尚未就绪(SSH 建连需 1-2s):缓存而非丢弃,上限 8KB 防无界增长
+      this.completion.close();
       if (this.pendingInputLen + data.length <= 8192) {
         this.pendingInput.push(data);
         this.pendingInputLen += data.length;
@@ -729,17 +759,23 @@ class TermSession {
     }
     dbg(`${this.sid} fe-send len=${data.length}`);
     void termInput(this.tab.id, data).catch(() => { /* 终端已关闭等后端错误忽略 */ });
-    if (this.altMode || this.suppressSettle > 0) return;
+    if (this.altMode || this.suppressSettle > 0) {
+      this.completion.close();
+      return;
+    }
     // 粘贴事件：正文计入 typedBuf，其中的 \r 只是插入换行，不结算
     if (data.includes('\x1b[200~')) {
       const m = data.match(/\x1b\[200~([\s\S]*?)\x1b\[201~/);
-      if (m) this.typedBuf += m[1];
+      if (m) {
+        this.typedBuf += m[1];
+        this.completion.schedule();
+      }
       return;
     }
     // typedBuf：可打印字符轻量追踪，弥补快速输入时屏幕回显滞后（回显保序但异步）；
-    // 转义序列整体吞掉（CSI = ESC [ 参数字节 终字节 0x40-0x7E），↑↓ 回调不清 buffer——
-    // 回调时 typedBuf 为空，结算自动回退到屏幕读取（屏幕上是真实命令）。
+    // CSI/SS3 行编辑或 Ctrl+R 后暂停补全到下一次结算，避免把搜索态/历史回调当成新输入。
     let settle = false;
+    let changed = false;
     for (const ch of data) {
       const code = ch.charCodeAt(0);
       if (this.escState === 'csi') {
@@ -751,21 +787,93 @@ class TermSession {
         this.escState = ch === '[' ? 'csi' : ch === 'O' ? 'ss3' : 'none';
         continue;
       }
-      if (ch === '\u001b') { this.escState = 'esc'; continue; }
+      if (ch === '\u001b') {
+        this.escState = 'esc';
+        this.completionEligible = false;
+        this.completion.close();
+        continue;
+      }
       if (ch === '\r') { settle = true; continue; }
-      if (ch === '\u007f' || ch === '\b') { this.typedBuf = this.typedBuf.slice(0, -1); continue; }
-      if (ch === '\u0003' || ch === '\u0004' || ch === '\u001a') { this.typedBuf = ''; continue; }
-      if (ch >= ' ') this.typedBuf += ch;
+      if (ch === '\t') { // 候选未打开时的 Tab 属于 Shell 原生补全，取消旧查询并暂停到下次结算
+        this.completionEligible = false;
+        this.completion.close();
+        continue;
+      }
+      if (ch === '\u007f' || ch === '\b') {
+        this.typedBuf = this.typedBuf.slice(0, -1);
+        changed = true;
+        continue;
+      }
+      if (ch === '\u0003' || ch === '\u0004' || ch === '\u001a') {
+        this.typedBuf = '';
+        this.completionEligible = true;
+        this.completion.close();
+        changed = true;
+        continue;
+      }
+      if (ch === '\u0015') { // Ctrl+U：清空当前输入行（补全接受也走这里）
+        this.typedBuf = '';
+        this.completionEligible = true;
+        changed = true;
+        continue;
+      }
+      if (ch === '\u0017') { // Ctrl+W：删除前一个词
+        this.typedBuf = this.typedBuf.replace(/\s+$/, '').replace(/\S+$/, '');
+        changed = true;
+        continue;
+      }
+      if (ch === '\u0012') { // Ctrl+R：Shell 反向搜索，输入不再代表最终命令
+        this.completionEligible = false;
+        this.completion.close();
+        continue;
+      }
+      if (ch >= ' ') {
+        this.typedBuf += ch;
+        changed = true;
+      }
     }
-    if (settle) this.settleFromBuffer();
+    if (settle) {
+      this.completion.close();
+      this.settleFromBuffer();
+      this.completionEligible = true;
+    } else if (changed && this.completionEligible) {
+      this.completion.schedule();
+    }
   }
 
   /** 回车结算：屏幕读取与 typedBuf 调和后作为新块名 */
   private settleFromBuffer(): void {
-    const cmd = this.reconcile(this.readCommandFromBuffer(), this.typedBuf.trim());
+    const screenCmd = this.readCommandFromBuffer();
+    const sensitivePrompt = isSensitivePromptText(this.currentBufferLine());
+    const cmd = this.reconcile(screenCmd, this.typedBuf.trim());
     this.typedBuf = '';
     if (!cmd) return; // 裸回车：bash 只重绘提示符，无输出，不成块
-    this.pushBlock(cmd);
+    /* 全局历史只采用与最终命令一致的屏幕回显；只能从未回显 typedBuf 得到内容时
+       宁可漏记，也不把密码提示等隐藏输入落盘。 */
+    this.pushBlock(cmd, screenCmd === cmd && !sensitivePrompt);
+  }
+
+  /** 当前光标物理行（密码提示识别；不移除 ANSI，buffer 已是纯文本）。 */
+  private currentBufferLine(): string {
+    const buf = this.term.buffer.active;
+    return buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true) ?? '';
+  }
+
+  /** 接受历史候选：清当前行并粘贴完整命令，不附加回车。 */
+  private acceptCompletion(command: string): void {
+    if (this.failed || this.exited || this.altMode) return;
+    this.completionEligible = true;
+    this.term.input('\u0015');
+    this.term.paste(command);
+    this.term.focus();
+  }
+
+  /** 全局历史 fire-and-forget：后端再次检查开关、敏感规则和单行约束。 */
+  private recordCommandHistory(command: string): void {
+    const cmd = command.trim();
+    if (!cmd || cmd.length > 4000 || /[\r\n]/.test(cmd) || isSensitiveCommandText(cmd)) return;
+    const kind: TermKind = (this.tab.data as { kind?: string }).kind === 'ssh' ? 'ssh' : 'local';
+    void commandHistoryRecord(cmd, kind).catch(() => { /* 历史失败不影响终端主路径 */ });
   }
 
   /**
@@ -779,10 +887,11 @@ class TermSession {
     return s;
   }
 
-  private pushBlock(name: string): void {
+  private pushBlock(name: string, recordHistory = true): void {
     // 新命令入块 = 上一块输出已定稿：上报项目时间线（命令 + 裁剪输出）
     const prev = this.blocks[this.blocks.length - 1];
     if (prev) this.reportBlock(prev, name);
+    if (recordHistory) this.recordCommandHistory(name);
     this.blocks.push({
       command: name,
       output: [],
@@ -999,9 +1108,11 @@ class TermSession {
     const alt = this.term.buffer.active.type === 'alternate';
     if (alt && !this.altMode) {
       this.altMode = true;
+      this.completion.close();
       this.altLastCommand = this.lastCommand;
     } else if (!alt && this.altMode) {
       this.altMode = false;
+      this.completion.close();
     }
   }
 
@@ -1015,6 +1126,7 @@ class TermSession {
     }
     if (this.exited) return;
     this.exited = true;
+    this.completion.close();
     dbg(`${this.sid} fe-exit code=${code}`);
     // 进程退出 = 会话终结：末块定稿上报时间线
     const last = this.blocks[this.blocks.length - 1];
@@ -1202,6 +1314,8 @@ class TermSession {
 
   /** 与后端重建会话：重置状态 → term_create；失败统一走 handleConnectError 分流。 */
   private async establish(): Promise<void> {
+    this.completion.close();
+    this.completionEligible = true;
     this.ready = false;
     this.exited = false;
     this.failed = false;
@@ -1268,6 +1382,7 @@ class TermSession {
 
   /* ---------- 尺寸 ---------- */
   private fitTerm(): void {
+    this.completion.close();
     if (!this.ready || this.failed || this.exited) return;
     try {
       this.fit.fit();
@@ -1407,6 +1522,8 @@ class TermSession {
     this.term.paste(String(cmd)); // 逐字符写入输入行，不执行；块名等用户回车时从屏幕读
     this.suppressSettle--;
     this.typedBuf += String(cmd);
+    this.completionEligible = true;
+    this.completion.schedule();
   }
 
   execute(cmd: string): void {
@@ -1414,6 +1531,8 @@ class TermSession {
     const active = getActiveTab(s);
     if (!active || active.id !== this.tab.id) s.activateTab(this.tab.id);
     if (this.failed || this.exited) return;
+    this.completion.close();
+    this.completionEligible = true;
     this.suppressSettle++;
     this.term.paste(String(cmd));
     this.suppressSettle--;
@@ -1435,6 +1554,8 @@ class TermSession {
   ctrlC(): void {
     if (this.failed || this.exited) return;
     this.typedBuf = '';
+    this.completionEligible = true;
+    this.completion.close();
     void termInput(this.tab.id, '\x03').catch(() => { /* 终端已关闭等后端错误忽略 */ });
   }
 
@@ -1445,6 +1566,10 @@ class TermSession {
     if (this.failed || this.exited) return;
     this.fitTerm();
     this.term.focus();
+  }
+
+  onDeactivated(): void {
+    this.completion.close();
   }
 
   /* ---------- 录制（tee 到 项目/.aishell/record/服务器-日期时间.log） ---------- */
@@ -1499,7 +1624,7 @@ class TermSession {
    */
   private async maybeAutoRecord(): Promise<void> {
     if (this.recording || this.exited || this.failed) return;
-    await ensureAutoRecordLoaded();
+    await ensureTerminalSettingsLoaded();
     if (!autoRecordTerminal || this.recording || this.exited || this.failed) return;
     await this.startRecording(true);
   }
@@ -1551,6 +1676,7 @@ class TermSession {
     this.searchBar = null;
     this.searchInput = null;
     this.searchCountEl = null;
+    this.completion.destroy();
     if (this.highlightRefreshFrame !== null) {
       window.cancelAnimationFrame(this.highlightRefreshFrame);
       this.highlightRefreshFrame = null;
@@ -1940,9 +2066,9 @@ export function useTerminal(tab: Tab, active: boolean, els: TermElementRefs): vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
 
-  /* keep-alive:active 从 false→true 时(对照旧版 bus 'tab-activated')fit + 聚焦 */
+  /* keep-alive:active 变化时同步聚焦/补全浮层（切走的隐藏标签不保留异步候选） */
   useEffect(() => {
-    if (!active) return;
-    sessionRef.current?.onActivated();
+    if (active) sessionRef.current?.onActivated();
+    else sessionRef.current?.onDeactivated();
   }, [active]);
 }

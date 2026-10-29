@@ -8,6 +8,7 @@ import { clearUnreferencedCredentials, clearUnreferencedServers, traceSetEnabled
 import { confirmDialog, toast } from './ui';
 import { icon } from './icons';
 import { toggleDebugPanel } from './debug';
+import { openHistoryTab } from './pages/workbench/history-open';
 
 interface PanelCommand {
   usage: string;                              // 命令用法（提示区展示）
@@ -78,6 +79,12 @@ const COMMANDS: PanelCommand[] = [
         toast(`清除失败: ${String(err)}`, 'error');
       }
     },
+  },
+  {
+    usage: 'history',
+    desc: '打开全局命令历史标签页（跨项目搜索、插入终端、删除或清空）',
+    match: (t) => t.length === 1 && t[0] === 'history',
+    run: () => openHistoryTab(),
   },
 ];
 

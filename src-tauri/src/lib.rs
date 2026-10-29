@@ -5,6 +5,7 @@ pub mod ai_impact;
 pub mod ai_repair;
 pub mod ai_window;
 pub mod browser;
+pub mod command_history;
 pub mod dashboard;
 pub mod mcp;
 pub mod notes;
@@ -229,6 +230,8 @@ pub fn run() {
             tunnels.set_app(app.handle().clone());
             // AI 会话 trace：注入日志目录与持久化开关初值（需在 manage(store) 移动前读取）
             trace::init(config_dir.join("ai-trace"), store.trace_enabled());
+            // 命令历史：独立于 aishell.json 的 JSON 文件（损坏/读取失败按空历史起步，不阻断启动）
+            let command_history = Arc::new(command_history::CommandHistory::load(&config_dir));
             app.manage(store.clone());
             app.manage(ssh.clone());
             app.manage(terms);
@@ -237,6 +240,7 @@ pub fn run() {
             app.manage(mcp.clone());
             app.manage(browser);
             app.manage(tunnels.clone());
+            app.manage(command_history);
             // 启动时按持久化配置同步监听（有已启用设备则自动拉起）
             tauri::async_runtime::spawn(async move {
                 mcp.sync().await;
@@ -293,6 +297,11 @@ pub fn run() {
             store::is_config_complete,
             store::get_state,
             store::get_task_project,
+            command_history::command_history_record,
+            command_history::command_history_complete,
+            command_history::command_history_list,
+            command_history::command_history_delete,
+            command_history::command_history_clear,
             store::save_settings,
             store::set_theme,
             store::upsert_server,

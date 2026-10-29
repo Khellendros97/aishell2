@@ -70,7 +70,7 @@ const EMPTY_STATE: AppState = {
     tunnelAutoStart: true,
     notifyAi: true,
     notifyLongTasks: true,
-    autoRecordTerminal: false, sidebarDefault: 'explorer',
+    autoRecordTerminal: false, commandHistoryEnabled: true, sidebarDefault: 'explorer',
     fileOpenMode: 'editor-first',
     closeToTray: false,
   },

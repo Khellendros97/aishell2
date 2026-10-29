@@ -54,6 +54,7 @@ interface SysFields {
   notifyAi: boolean;
   notifyLongTasks: boolean;
   autoRecordTerminal: boolean;
+  commandHistoryEnabled: boolean;
   fileOpenMode: AppSettings['fileOpenMode'];
   closeToTray: boolean;
 }
@@ -65,6 +66,7 @@ const EMPTY_FIELDS: SysFields = {
   approvalMode: 'smart', autoBackup: false, mcpPort: '', compactServerList: false,
   sidebarDefault: 'explorer',
   tunnelAutoStart: true, notifyAi: true, notifyLongTasks: true, autoRecordTerminal: false,
+  commandHistoryEnabled: true,
   fileOpenMode: 'editor-first', closeToTray: false,
 };
 
@@ -113,6 +115,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { action: '复制终端选区', keys: ['Ctrl+Shift+C'] },
       { action: '粘贴到终端', keys: ['Ctrl+Shift+V'] },
       { action: '有选区时复制，无选区时粘贴', keys: ['鼠标中键'], detail: 'vim、tmux 等接管鼠标时以终端程序行为为准' },
+      { action: '选择历史补全项', keys: ['↑', '↓'], detail: '历史补全列表打开时' },
+      { action: '接受历史补全 / 关闭列表', keys: ['Tab', 'Esc'], detail: '仅补全，不自动执行；列表关闭时 Tab 保留 Shell 原生补全' },
     ],
   },
   {
@@ -219,6 +223,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyAi: s.settings.notifyAi ?? true,
       notifyLongTasks: s.settings.notifyLongTasks ?? true,
       autoRecordTerminal: s.settings.autoRecordTerminal ?? false,
+      commandHistoryEnabled: s.settings.commandHistoryEnabled ?? true,
       fileOpenMode: s.settings.fileOpenMode ?? 'editor-first',
       closeToTray: s.settings.closeToTray ?? false,
     });
@@ -327,6 +332,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyAi: fields.notifyAi,
       notifyLongTasks: fields.notifyLongTasks,
       autoRecordTerminal: fields.autoRecordTerminal,
+      commandHistoryEnabled: fields.commandHistoryEnabled,
       fileOpenMode: fields.fileOpenMode,
       closeToTray: fields.closeToTray,
     };
@@ -542,6 +548,16 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
                   onChange={(e) => { const checked = e.currentTarget.checked; setFields((f) => ({ ...f, autoRecordTerminal: checked })); }}
                 />
                 <div className="hint">开启后，每个终端（SSH/本地）会话建立时自动开始录制输出到项目目录 .aishell/record/&lt;名称&gt;-&lt;时间戳&gt;.log，可在终端顶部「停止录制」按钮手动结束；关闭后终端不再自动录制，已有的录制按钮仍可手动开启</div>
+              </div>
+              <div className="field">
+                <label>全局命令历史与补全</label>
+                <input
+                  id="f-command-history-enabled"
+                  type="checkbox"
+                  checked={fields.commandHistoryEnabled}
+                  onChange={(e) => { const checked = e.currentTarget.checked; setFields((f) => ({ ...f, commandHistoryEnabled: checked })); }}
+                />
+                <div className="hint">开启后，跨项目记录本地/SSH 终端中执行的单行命令，并在输入时显示历史补全（Tab 接受，Enter 仍执行）。疑似密码、令牌或 API Key 的输入不会记录；关闭后停止新记录和补全，已有历史可在命令面板输入 history 打开管理</div>
               </div>
             </fieldset>
             <fieldset className="llm-group">

@@ -1,0 +1,38 @@
+/* 全局命令历史标签页：工具栏 + 高密度命令行，布局参照 trace.css。 */
+.history-tab { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-0); color: var(--text-1); }
+.history-toolbar {
+  flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 12px;
+  background: var(--bg-1); border-bottom: 1px solid var(--border);
+}
+.history-title { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 13px; font-weight: 600; color: var(--text-0); }
+.history-search { position: relative; flex: 1; max-width: 520px; min-width: 180px; margin-left: auto; }
+.history-search > .ic { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--text-2); pointer-events: none; }
+.history-search > .input { width: 100%; padding-left: 30px; }
+.history-kind { width: 112px; flex: none; }
+.history-clear:hover:not(:disabled), .history-delete:hover { color: var(--red); }
+.history-body { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 0; }
+.history-row {
+  display: grid; grid-template-columns: minmax(180px, 1fr) 46px 54px 122px auto;
+  align-items: center; gap: 10px; min-height: 38px; padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.history-row:hover { background: var(--bg-hover); }
+.history-command {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-0); font-family: var(--font-mono); font-size: 12px;
+}
+.history-source { font-size: 11px; color: var(--text-2); }
+.history-source.ssh { color: var(--accent); }
+.history-count, .history-time { color: var(--text-2); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.history-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.history-empty { padding: 56px 20px; text-align: center; color: var(--text-2); font-size: 13px; }
+.history-status {
+  flex: none; display: flex; justify-content: space-between; gap: 16px; padding: 6px 12px;
+  border-top: 1px solid var(--border); background: var(--bg-1); color: var(--text-2); font-size: 11px;
+}
+@media (max-width: 900px) {
+  .history-title { display: none; }
+  .history-row { grid-template-columns: minmax(160px, 1fr) 42px 110px auto; }
+  .history-count { display: none; }
+  .history-status > span { display: none; }
+}

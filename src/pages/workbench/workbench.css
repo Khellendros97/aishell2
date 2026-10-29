@@ -116,6 +116,30 @@
 .term-search .term-search-case { font-size: 11px; font-weight: 600; letter-spacing: -0.5px; }
 .term-search .icon-btn.active { color: var(--accent); background: var(--accent-dim); }
 
+/* 全局历史补全：每个终端会话独立持有，光标附近浮层，不接管关闭态的 Shell Tab */
+.term-complete {
+  position: absolute; z-index: 6; display: none; width: max-content;
+  min-width: 340px; max-width: min(720px, calc(100% - 16px)); max-height: 310px;
+  overflow: hidden; background: var(--bg-1); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  font-family: var(--font-mono); font-size: 12px;
+}
+.term-complete.open { display: block; }
+.term-complete-list { max-height: 278px; overflow-y: auto; padding: 4px; }
+.term-complete-item {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 30px;
+  padding: 5px 8px; border: 0; border-radius: 4px; background: transparent;
+  color: var(--text-1); text-align: left; cursor: default;
+}
+.term-complete-item.active { background: var(--accent-dim); color: var(--text-0); }
+.term-complete-command { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-complete-command strong { color: var(--accent); font-weight: 600; }
+.term-complete-meta { flex: none; color: var(--text-2); font-family: var(--font-ui); font-size: 10px; }
+.term-complete-foot {
+  padding: 4px 10px; border-top: 1px solid var(--border); color: var(--text-2);
+  font-family: var(--font-ui); font-size: 10px; white-space: nowrap;
+}
+
 /* 历史命令抽屉（右侧 280px，可开合） */
 .term-drawer { width: 280px; flex: none; display: flex; flex-direction: column; background: var(--bg-1);
   border-left: 1px solid var(--border); }

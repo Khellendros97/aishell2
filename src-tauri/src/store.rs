@@ -214,6 +214,10 @@ pub struct Settings {
     /// 终端/AI 会话在后台继续运行。旧配置无此字段时按关闭处理（保持原行为）。
     #[serde(default)]
     pub close_to_tray: bool,
+    /// 命令历史：开启后本地/SSH 终端命令记入 `<config_dir>/command-history.json`
+    /// （敏感命令由 command_history.rs 后端过滤，不进历史）。旧配置无此字段时按开启处理。
+    #[serde(default = "default_true")]
+    pub command_history_enabled: bool,
 }
 
 /// 全新安装（无 aishell.json）默认值：自动备份远程文件与自动切换工作区域按开启。
@@ -236,6 +240,7 @@ impl Default for Settings {
             sidebar_default: SidebarDefault::default(),
             file_open_mode: FileOpenMode::default(),
             close_to_tray: false,
+            command_history_enabled: true,
         }
     }
 }
@@ -3854,6 +3859,7 @@ mod tests {
                 sidebar_default: crate::store::SidebarDefault::default(),
                 file_open_mode: crate::store::FileOpenMode::default(),
                 close_to_tray: false,
+                command_history_enabled: true,
             },
             credentials: vec![
                 Credential {
@@ -6980,6 +6986,7 @@ mod tests {
                     sidebar_default: crate::store::SidebarDefault::default(),
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
+                    command_history_enabled: true,
                 },
                 Some("sk-test-key"),
                 None,
@@ -7180,6 +7187,7 @@ mod tests {
                     sidebar_default: crate::store::SidebarDefault::default(),
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
+                    command_history_enabled: true,
                 },
                 None,
                 Some("bsk-1"),
@@ -8300,6 +8308,47 @@ mod tests {
         assert!(
             !reloaded.settings().close_to_tray,
             "旧配置无 closeToTray 字段默认关闭"
+        );
+    }
+
+    /// 命令历史：全新默认为开启；旧配置无 commandHistoryEnabled 字段同样按开启，
+    /// 关闭后可持久化回读（记录逻辑见 command_history.rs）。
+    #[test]
+    fn command_history_enabled_defaults_on_legacy_config() {
+        let config = temp_config_dir("command-history-default");
+        let store = test_store(config.clone());
+        assert!(
+            store.settings().command_history_enabled,
+            "全新默认应为开启"
+        );
+        // 先落盘一次配置（test_store 不写 aishell.json），再删字段模拟旧配置
+        store.save_settings(store.settings().clone(), None, None).unwrap();
+        let state_path = config.join(STATE_FILE);
+        let raw = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("settings")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("commandHistoryEnabled");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let reloaded = test_store(config);
+        assert!(
+            reloaded.settings().command_history_enabled,
+            "旧配置无 commandHistoryEnabled 字段默认开启"
+        );
+        // 关闭后回读仍为关闭
+        let mut settings = reloaded.settings().clone();
+        settings.command_history_enabled = false;
+        reloaded.save_settings(settings, None, None).unwrap();
+        assert!(
+            !test_store(reloaded.config_dir().to_path_buf())
+                .settings()
+                .command_history_enabled,
+            "关闭状态应持久化"
         );
     }
 

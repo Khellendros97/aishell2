@@ -31,6 +31,7 @@ import { PANELS } from './sidebar/panels';
 import { TAB_TYPES } from './tabs/registry';
 import { setWorkbenchActive } from './tabs/browser-engine';
 import { AiPanel } from './ai/AiPanel';
+import { consumePendingHistoryTab } from './history-open';
 import './workbench.css';
 
 /** 工作台 AI 面板的分离模式常量（模块级，避免每次渲染生成新对象触发 AiPanel 重挂） */
@@ -160,12 +161,15 @@ export default function Workbench({ active, targetParam, onReady, onFail }: Work
       s.setProject(project);
       s.setPanel('explorer'); // 默认面板
       s.setAiVisible(true);   // AI 面板默认开(原型 #ai-panel 常驻布局)
+      const openHistory = consumePendingHistoryTab();
       s.openTab({
         id: 'term-local',
         type: 'terminal',
         title: '本地终端',
         data: { kind: 'local', cwd: project.path },
+        activate: !openHistory,
       });
+      if (openHistory) s.openTab({ id: 'global-history', type: 'history', title: '全局历史' });
       onReady(project.id);
     })();
     return () => { alive = false; };

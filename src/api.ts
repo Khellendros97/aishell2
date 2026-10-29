@@ -6,7 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
-  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
+  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
 } from './types';
 
 export function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -138,6 +138,17 @@ export const onTermData = (id: string, cb: (data: string) => void): Promise<Unli
   listen<{ data: string }>(`term:data:${id}`, (e) => cb(e.payload.data));
 export const onTermExit = (id: string, cb: (code: number | null) => void): Promise<UnlistenFn> =>
   listen<{ code: number | null }>(`term:exit:${id}`, (e) => cb(e.payload.code));
+
+/* ---------------- 全局命令历史（独立 command-history.json） ---------------- */
+export const commandHistoryRecord = (command: string, kind: CommandHistoryKind) =>
+  call<void>('command_history_record', { command, kind });
+export const commandHistoryComplete = (prefix: string, limit = 8) =>
+  call<CommandHistoryEntry[]>('command_history_complete', { prefix, limit });
+export const commandHistoryList = (query = '', kind: CommandHistoryKind | null = null, limit = 200) =>
+  call<CommandHistoryEntry[]>('command_history_list', { query, kind, limit });
+export const commandHistoryDelete = (command: string) =>
+  call<void>('command_history_delete', { command });
+export const commandHistoryClear = () => call<void>('command_history_clear');
 
 /* ---------------- fs ---------------- */
 export const fsList = (path: string) => call<FsEntry[]>('fs_list', { path });
