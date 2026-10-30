@@ -4,7 +4,7 @@
  * 注意：Tauri 把 Rust snake_case 参数映射为 JS camelCase。
  */
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
 } from './types';
@@ -279,7 +279,7 @@ export const onTunnelsChanged = (cb: () => void): Promise<UnlistenFn> =>
  *  - actionStart/actionEnd：受控工具（write/edit/delete_path/run_command/sftp_upload/sftp_download）
  *    执行生命周期（来自 tool_execution_start/end，toolCallId 关联审批卡）；
  *  - settled：回合以 error 收尾（pi 不补发 done）时的收尾信号，前端据此把已流出的正文定稿落盘。 */
-export type AiEvent =
+type AiEventBody =
   | { type: 'delta'; text: string }
   /** 思维链增量：生成中临时预览（「深度思考 n 秒」+ 横向滚动正文），不进历史；
    *  正文/工具/回合结束事件到达后前端丢弃该组件 */
@@ -317,6 +317,11 @@ export type AiEvent =
   | { type: 'stagedDelivered'; id: string; message: ChatMsg }
   /** 取消后的队列重建失败等异步错误；目标卡片应移除并提示用户。 */
   | { type: 'stagedError'; id: string; message: string };
+
+/** 回合事件 = 事件体 + 后端注入的全局单调序号 seq（进程内递增）。
+ *  窗口分离时新窗口要接管「已经在跑」的回合：它按宿主快照的 lastSeq 去重回放
+ *  挂载间隙收到的事件（见 ai-engine.ts 的分离窗口接管逻辑；无 seq 的事件一律回放）。 */
+export type AiEvent = AiEventBody & { seq?: number };
 export interface AiStagedItem {
   id: string;
   message: ChatMsg;
@@ -403,6 +408,25 @@ export const onAiWindowChanged = (cb: (ev: AiWindowChangedEvent) => void): Promi
 /** 「添加到对话」转发事件（仅分离窗口监听） */
 export const onAiForwardRef = (projectId: string, cb: (payload: Record<string, unknown>) => void): Promise<UnlistenFn> =>
   listen<Record<string, unknown>>(`ai:forward-ref:${projectId}`, (e) => cb(e.payload));
+
+/* ---- 流式回合跨窗口交接（分离窗口挂载时接管正在生成的回合） ----
+   pending（流式正文/工具行/动作卡）只活在各自 webview 内存里：宿主是从回合开始就在收流的
+   上下文，分离窗口是全新 JS 堆。新窗口挂载后向宿主索取一份快照，之后继续双端订阅。
+   两个事件都是窗口级广播（emit 走 core:event:default），宿主只回一次、独立窗口只取自己的。 */
+/** 流式回合快照的线上形态：payload 为 ai-engine 的 Pending（actions 由 Map 拍平成数组），
+ *  lastSeq = 宿主已处理到的最后一条事件 seq（新窗口据此去重回放挂载间隙的事件） */
+export interface AiLiveTurnEntry { pending: unknown; lastSeq: number }
+/** 独立窗口 → 宿主：请给我该项目所有仍在生成中的回合快照 */
+export const aiLiveRequest = (projectId: string) => emit('ai:live-request', { projectId });
+/** 宿主 → 独立窗口：回合快照答复（按会话 id 索引；无在跑的回合时为空对象） */
+export const aiLiveReply = (projectId: string, turns: Record<string, AiLiveTurnEntry>) =>
+  emit('ai:live-reply', { projectId, turns });
+/** 宿主窗口监听索取请求（独立窗口不监听：它的上下文不是流的主人） */
+export const onAiLiveRequest = (cb: (projectId: string) => void): Promise<UnlistenFn> =>
+  listen<{ projectId: string }>('ai:live-request', (e) => cb(e.payload.projectId));
+/** 独立窗口监听宿主答复 */
+export const onAiLiveReply = (cb: (projectId: string, turns: Record<string, AiLiveTurnEntry>) => void): Promise<UnlistenFn> =>
+  listen<{ projectId: string; turns: Record<string, AiLiveTurnEntry> }>('ai:live-reply', (e) => cb(e.payload.projectId, e.payload.turns));
 
 /* ---------------- AI 会话 trace（Rust trace.rs） ----------------
    开关持久化在 AppState.traceEnabled（命令面板 `trace on/off`）；日志按会话分文件落盘
@@ -593,15 +617,16 @@ export { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 /** 渲染项目仪表盘（执行 .aishell/dashboard/dashboard.py 并取组件 spec） */
 export const dashboardRender = (projectId: string) =>
   call<DashboardRender>('dashboard_render', { projectId });
-/** 保存仪表盘备忘录（memo.md，原子写） */
+/** 保存仪表盘备忘录（memo.md，原子写）；返回文件新的 savedAt（unix 毫秒），
+ *  面板据此丢弃「早于本次保存」的渲染结果（渲染秒级，结果里可能是旧快照） */
 export const dashboardSaveMemo = (projectId: string, content: string) =>
-  call<void>('dashboard_save_memo', { projectId, content });
-/** 保存备忘录顶部的可编辑表格（table.json 整表覆盖写） */
+  call<number>('dashboard_save_memo', { projectId, content });
+/** 保存备忘录顶部的可编辑表格（table.json 整表覆盖写）；返回新的 savedAt（同上） */
 export const dashboardSaveTable = (projectId: string, columns: { key: string; title: string }[], rows: Record<string, string>[]) =>
-  call<void>('dashboard_save_table', { projectId, columns, rows });
+  call<number>('dashboard_save_table', { projectId, columns, rows });
 /** 渐进渲染帧（脚本每声明一个组件推一帧；面板边采集边渲染，不等脚本跑完） */
 export const onDashboardProgress = (cb: (projectId: string, spec: DashboardSpec) => void): Promise<UnlistenFn> =>
   listen<{ projectId: string; spec: DashboardSpec }>('dashboard:progress', (e) => cb(e.payload.projectId, e.payload.spec));
-/** 仪表盘变更通知（AI reload / memo 保存后广播，面板据此即时刷新） */
+/** 仪表盘变更通知（AI dashboard_reload 成功后广播，面板据此即时刷新；备忘录保存不广播） */
 export const onDashboardChanged = (cb: (projectId: string) => void): Promise<UnlistenFn> =>
   listen<{ projectId: string }>('dashboard:changed', (e) => cb(e.payload.projectId));

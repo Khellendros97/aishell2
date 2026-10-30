@@ -837,6 +837,9 @@ export interface DashboardComponent {
   mime?: string;
   /** chart：echarts option（折线/柱状/饼图已按需注册） */
   option?: Record<string, unknown>;
+  /** memo：memo.md/table.json 的最后修改时间（unix 毫秒）。渲染是秒级的，结果要等脚本跑完
+   *  才送达面板，期间用户保存的单元格不能被这次渲染的旧快照回滚——面板据此丢弃陈旧结果 */
+  savedAt?: number;
 }
 
 export interface DashboardSpec {

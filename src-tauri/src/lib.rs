@@ -191,7 +191,8 @@ pub fn run() {
             // 内置浏览器（主窗口内嵌多子 webview，按页面懒创建）：先注入 AppHandle（事件发射/建视图用），
             // AiActions 的 browser_* 动作桥与前端 browser_* 命令共用同一管理器（多页面共享）
             browser::set_app(app.handle().clone());
-            // 仪表盘：渲染/memo 变更后向面板广播 dashboard:changed（面板监听即时刷新）
+            // 仪表盘：脚本渲染（AI reload）后向面板广播 dashboard:changed（面板监听即时刷新；
+            // 备忘录/表格保存只写文件不重跑脚本，故不广播）
             dashboard::set_app(app.handle().clone());
             let browser = Arc::new(browser::BrowserManager::new());
             let ai = Arc::new(ai::AiManager::new(

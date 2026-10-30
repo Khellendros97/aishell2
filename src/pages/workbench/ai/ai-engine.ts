@@ -65,6 +65,9 @@
  *  聚合事件带回当前会话 id，宿主再以持久化快照重对账并恢复显示。分离状态按项目 id
  *  记录在模块级 detachedProjects（ai:window-changed 驱动），isAiDetached/subscribeAiDetach
  *  供宿主 React 外部订阅显隐 AI 面板；宿主「添加到对话」经转发桩送达独立窗口。
+ *  流式 pending 只活在各自 webview 内存里：独立窗口新挂载时是空的（delta/tool 在无 pending
+ *  时按「回合已结束」丢弃、done 也不定稿——正在跑的回合会整个消失），故挂载后向宿主取一次
+ *  快照并按事件 seq 去重回放挂载间隙的事件（见「分离窗口接管流式回合」）。
  */
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -72,9 +75,10 @@ import MarkdownIt from 'markdown-it';
 import type { AiActionRecord, AiMode, AppState, AttachImageItem, BrowserPageRef, BrowserRef, ChatMsg, ChatSession, FileRef, ImageRef, LlmConfig, NoteRef, PathRef, PcapRef, Project, Server, ServerRef, SkillRef, TermSnapshot } from '../../../types';
 import { icon, type IconName } from '../../../icons';
 import {
-  aiAbort, aiAttachImages, aiCancelSteer, aiChat, aiDebugInfo, aiForwardRef, aiGenerateSessionTitle, aiReadImage, aiRepairSession, aiRespondApproval, aiRespondAsk, aiRespondConfirm, aiRespondDbRequest, aiSetThinking, aiStagedList, aiSteer, aiWindowClose, aiWindowOpen, getState, onAiEvent, onAiForwardRef, onAiSessionTitle, onAiWindowChanged, saveDbConnection, saveSettings,
+  aiAbort, aiAttachImages, aiCancelSteer, aiChat, aiDebugInfo, aiForwardRef, aiGenerateSessionTitle, aiLiveReply, aiLiveRequest, aiReadImage, aiRepairSession, aiRespondApproval, aiRespondAsk, aiRespondConfirm, aiRespondDbRequest, aiSetThinking, aiStagedList, aiSteer, aiWindowClose, aiWindowOpen, getState, onAiEvent, onAiForwardRef, onAiLiveReply, onAiLiveRequest, onAiSessionTitle, onAiWindowChanged, saveDbConnection, saveSettings,
   sessionArchive, sessionNote, sessionUpsert, sessionsGet, setAiMode, stagingAccept, stagingList, traceStatus,
   type AiEvent,
+  type AiLiveTurnEntry,
   type AiSessionTitleEvent,
   type AiStagedItem,
 } from '../../../api';
@@ -89,6 +93,7 @@ import { openArchiveModal } from './ArchiveModal';
 import { openNote } from '../tabs/NoteTab';
 import { DB_DEFAULT_PORTS, DB_KIND_LABEL } from '../db';
 import { reconcileSessionSnapshot } from './session-sync';
+import { filterReplayable, fromWirePending, maxPendingSeq, toWirePending } from './live-turn';
 
 /* ---------- 面板样式（原型 workbench-ai.js 注入的样式 + 错误气泡红边） ---------- */
 const STYLE = `
@@ -521,8 +526,10 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
 };
 
 /* ---------- 状态 ---------- */
-/** 受控工具动作卡（Agent 审批 / YOLO 自动执行 / 历史只读），按 toolCallId 索引 */
-interface ActionCard {
+/** 受控工具动作卡（Agent 审批 / YOLO 自动执行 / 历史只读），按 toolCallId 索引；
+ *  finalize 时随 assistant 消息持久化，textLen/seq 只用于时序穿插。
+ *  导出仅给 live-turn.ts 的线上形态用（type-only import，无运行时依赖）。 */
+export interface ActionCard {
   toolCallId: string;
   tool: string;
   intent: string;
@@ -567,8 +574,9 @@ interface ToolLine {
   seq: number;
 }
 
-/** 生成中/错误气泡的瞬时状态（不进 ChatSession.messages，不落盘）；tools 为工具活动行（同上） */
-interface Pending {
+/** 生成中/错误气泡的瞬时状态（不进 ChatSession.messages，不落盘）；tools 为工具活动行（同上）。
+ *  导出仅给 live-turn.ts 的线上形态用（type-only import，无运行时依赖）。 */
+export interface Pending {
   phase: 'typing' | 'stream' | 'error';
   text: string;
   error?: string;
@@ -760,6 +768,9 @@ interface ProjectContext {
   subscribing: Set<string>;
   /** 按 projectId:sessionId 串行化 session_upsert，确保快照按产生顺序落盘。 */
   persistQueues: Map<string, Promise<void>>;
+  /** 每个会话已处理到的最后一条事件 seq（后端注入）：分离窗口索取快照时回传，
+   *  新窗口据此去重挂载间隙的事件（见「分离窗口接管流式回合」）。 */
+  lastEventSeq: Map<string, number>;
 }
 
 /** 项目上下文模块级常驻：工作台 React 面板重挂时只换视图，不丢历史、pending 或事件订阅。 */
@@ -1043,6 +1054,7 @@ function getProjectContext(p: Project): ProjectContext {
     subscriptions: new Map(),
     subscribing: new Set(),
     persistQueues: new Map(),
+    lastEventSeq: new Map(),
   };
   projectContexts.set(p.id, created);
   return created;
@@ -1197,6 +1209,8 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
   /* 分离窗口的「添加到对话」转发接收（host 不订阅；cleanup 退订） */
   mountedForwardHandle = mountedHandle;
   if (panelOptions.detach?.role === 'detached') void ensureForwardRefListener();
+  /* 流式回合交接：宿主应答独立窗口的快照请求（模块级常驻，面板卸载后宿主 ctx 仍在收流） */
+  ensureLiveRequestListener();
 
   /* 自动切换 AI 工作区域：激活终端标签（含新开终端）时跟随切换。
      legacy 由 bus 'tab-activated' 广播（activeId 变化时发激活 Tab），
@@ -1228,7 +1242,10 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
   panelRoot = container;
   container.addEventListener('keydown', onPanelKeydown, true);
   container.addEventListener('mousedown', onMiddleMouseDown);
-  void loadSessions();
+  /* 分离窗口：会话与订阅就绪后向宿主索取「正在生成的回合」快照（挂载即接管，见 hydrateLiveTurns） */
+  void loadSessions().then(() => {
+    if (panelOptions.detach?.role === 'detached') void hydrateLiveTurns(ctx);
+  });
   void loadEffort();
   if (panelOptions.workbenchIntegration) void refreshStagingNotice();
   else stagingNotice.hidden = true;
@@ -1434,6 +1451,107 @@ function dispatchForwardRef(payload: Record<string, unknown>): void {
       break;
     default: break;
   }
+}
+
+/* ---------- 分离窗口接管流式回合（宿主 → 独立窗口；线上形态与去重规则见 live-turn.ts） ----------
+   pending 只活在各自 webview 内存里：独立窗口是全新 JS 堆，挂载时 pendingBy 为空，而
+   delta/tool/action 事件在无 pending 时按「回合已结束」丢弃、done 也不定稿——正在生成的回合
+   会在独立窗口里整个消失（聚合后还会把缺最后一条 assistant 消息的快照当权威落盘）。故独立
+   窗口挂载完成后向宿主取一次快照；挂载到快照到达之间的事件先缓冲，按 seq 去重后回放。 */
+/** 等待宿主快照的会话 → 挂载间隙收到的事件（快照落地后按 seq 过滤回放） */
+const liveHydrating = new Map<string, AiEvent[]>();
+/** 宿主没应答时的兜底上限：一直缓冲等于又丢一次流，超时按原样回放 */
+const LIVE_HYDRATE_TIMEOUT_MS = 3000;
+let liveHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+let liveReplyListenerStarted = false;
+let liveRequestListenerStarted = false;
+
+/** 独立窗口：订阅宿主答复（模块级一次；窗口销毁即随 webview 结束） */
+function ensureLiveReplyListener(): void {
+  if (liveReplyListenerStarted) return;
+  liveReplyListenerStarted = true;
+  onAiLiveReply((pid, turns) => applyLiveTurns(pid, turns)).catch(() => {
+    liveReplyListenerStarted = false;
+  });
+}
+
+/** 宿主：答复独立窗口的快照请求。独立窗口本体不答复——它不是这条流的来源，它的
+ *  ctx 是从快照新建的，回出去只会把宿主正在累加的正文截断成后半段。 */
+function ensureLiveRequestListener(): void {
+  if (liveRequestListenerStarted) return;
+  liveRequestListenerStarted = true;
+  onAiLiveRequest((pid) => replyLiveTurns(pid)).catch(() => {
+    liveRequestListenerStarted = false;
+  });
+}
+
+function replyLiveTurns(projectId: string): void {
+  if (panelOptions.detach?.role === 'detached') return;
+  const ctx = projectContexts.get(projectId);
+  const turns: Record<string, AiLiveTurnEntry> = {};
+  if (ctx) {
+    for (const [sid, pending] of ctx.pendingBy) {
+      if (!pending) continue;
+      turns[sid] = { pending: toWirePending(pending), lastSeq: ctx.lastEventSeq.get(sid) ?? 0 };
+    }
+  }
+  void aiLiveReply(projectId, turns).catch(() => { /* 独立窗口可能已关闭 */ });
+}
+
+/** 独立窗口挂载完成后调用：先进入缓冲态再索取快照（顺序不能反，否则请求往返期间的
+ *  增量会直接丢掉），快照到达后统一回放缓冲。 */
+async function hydrateLiveTurns(ctx: ProjectContext): Promise<void> {
+  if (panelOptions.detach?.role !== 'detached') return;
+  if (liveHydrating.size > 0) return; // 本窗口只接管一次（挂载即触发）
+  ensureLiveReplyListener();
+  const sids = [...ctx.sessions.keys()];
+  if (sids.length === 0) return;
+  for (const sid of sids) liveHydrating.set(sid, []);
+  try {
+    await aiLiveRequest(ctx.project.id);
+  } catch {
+    /* 无 Tauri 环境：直接放行缓冲（没有宿主可问） */
+    finishLiveHydration(ctx.project.id, null);
+    return;
+  }
+  liveHydrateTimer = setTimeout(() => finishLiveHydration(ctx.project.id, null), LIVE_HYDRATE_TIMEOUT_MS);
+}
+
+/** 宿主答复到达：还原每个仍在生成中的会话的 pending，再回放缓冲里快照未覆盖的事件 */
+function applyLiveTurns(pid: string, turns: Record<string, AiLiveTurnEntry>): void {
+  if (liveHydrating.size === 0) return; // 不是本次索取（或已收尾）
+  const ctx = projectContexts.get(pid);
+  if (!ctx) return;
+  for (const [sid, entry] of Object.entries(turns ?? {})) {
+    if (!liveHydrating.has(sid)) continue;
+    const pending = fromWirePending(entry.pending);
+    if (!pending) continue;
+    ctx.pendingBy.set(sid, pending);
+    // 接管快照后把到达序号推到快照之后，新工具行/动作卡才会排在宿主旧条目之后
+    toolSeq = Math.max(toolSeq, maxPendingSeq(pending));
+  }
+  finishLiveHydration(pid, turns);
+}
+
+/** 结束缓冲：按快照的 lastSeq 回放缓冲事件（无快照/超时按 0，全部回放），并刷新可见会话 */
+function finishLiveHydration(pid: string, turns: Record<string, AiLiveTurnEntry> | null): void {
+  if (liveHydrateTimer) {
+    clearTimeout(liveHydrateTimer);
+    liveHydrateTimer = null;
+  }
+  const ctx = projectContexts.get(pid);
+  const sids = [...liveHydrating.keys()];
+  for (const sid of sids) {
+    const buffered = liveHydrating.get(sid) ?? [];
+    liveHydrating.delete(sid);
+    if (!ctx) continue;
+    const lastSeq = turns?.[sid]?.lastSeq ?? 0;
+    for (const ev of filterReplayable(buffered, lastSeq)) handleEvent(ctx, sid, ev);
+  }
+  if (!ctx || ctx !== viewContext || unmounted) return;
+  // 快照/回放改变了流式状态：重建可见会话（pending 气泡此前不存在，需全量挂上）
+  renderSessionBar();
+  refreshActive();
 }
 
 /* ---------- wbHandles.ai 句柄（终端模块添加快照 / 服务器引用 / 路径引用） ---------- */
@@ -1848,6 +1966,13 @@ async function switchEffort(level: LlmConfig['effort']): Promise<void> {
 }
 
 function handleEvent(ctx: ProjectContext, sid: string, ev: AiEvent): void {
+  /* 接管前缓冲：独立窗口等待宿主快照期间，事件只入队不派发。这些增量属于快照之前的回合，
+     此刻 pending 还是空的（delta/tool 会被当「回合已结束」丢弃），直接处理就只剩后半段；
+     快照落地后按 seq 去重回放（见 finishLiveHydration）。 */
+  if (liveHydrating.has(sid)) {
+    liveHydrating.get(sid)?.push(ev);
+    return;
+  }
   /* 事件回调必须使用其订阅所属项目上下文；项目切换后仍可在后台定稿/落盘，
      只有当前可见上下文才触碰 DOM。同步执行期间暂借旧引擎别名，结束后恢复。 */
   const previous = { project, sessions, pendingBy, stagedBy, expandedGroups, activeSessionId, eventContext };
@@ -1872,6 +1997,12 @@ function handleEvent(ctx: ProjectContext, sid: string, ev: AiEvent): void {
 }
 
 function handleEventBody(sid: string, ev: AiEvent): void {
+  /* 记录已处理到的事件序号：分离窗口索取流式快照时回传，供它去重挂载间隙的事件。
+     取最大值而不是「最后一条」——命令线程与 pi 读取线程并发发送，送达顺序可能交错，
+     用最大值才不会把已处理的事件误判成未处理（快照里其实已经含了）。 */
+  if (typeof ev.seq === 'number' && eventContext) {
+    if (ev.seq > (eventContext.lastEventSeq.get(sid) ?? 0)) eventContext.lastEventSeq.set(sid, ev.seq);
+  }
   /* 回合已结束/被用户中断（pending 为 null）时，迟到的回合事件一律丢弃，不复活新
      pending：复活会把 isGenerating 置回 true——发送键退化成停止键（「中断后再次
      发消息发不出去」的来源之一），且复活气泡与本地已定稿的正文重复。正常回合的

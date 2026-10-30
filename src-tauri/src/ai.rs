@@ -15,6 +15,8 @@
 //!     真正的 user 消息进入 pi，前端据此切分当前 AI 片段并写入正式历史；`stagedError` 为异步重建失败
 //!   - `{type:"notice",message}`：后端自愈提示（会话历史损坏已自动修复 / 检测到损坏待修复），
 //!     纯信息，不进对话历史，前端只弹 toast
+//!   - 所有事件都附带 `seq`（进程内全局单调递增）：窗口分离时新窗口要接管「已经在跑」的回合，
+//!     向宿主取一份流式 pending 快照，再按 `seq > 快照 lastSeq` 回放挂载间隙的事件（见 ai-engine.ts）
 //!
 //! 会话自愈：发送前 `ai_repair::auto_repair_session` 校验 jsonl（第一层，发现结构性损坏则
 //! 杀进程→备份→原子写回，随后按修复后文件重生）；回合以 error 收尾时异步检测（第二层），
@@ -348,12 +350,27 @@ fn sync_native_prompts(queue: &mut [StagedMessage], native: &[String]) {
     }
 }
 
+/// AI 回合事件的全局单调序号（进程生命周期内递增，不复位）。
+static AI_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 发送一条 `ai:event:<key>` 事件：给载荷注入 `seq`（全局单调）。
+/// 用途：窗口分离时新窗口要接管「已经在跑」的回合，它向宿主取一份流式 pending 快照，
+/// 挂载间隙收到的事件按 `seq > 快照 lastSeq` 去重回放——没有序号就只能靠猜边界
+/// （见 ai-engine.ts「分离窗口接管流式回合」）。
+fn emit_ai_event(app: &AppHandle, event: &str, mut payload: serde_json::Value) {
+    let seq = AI_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("seq".to_string(), json!(seq));
+    }
+    let _ = app.emit(event, payload);
+}
+
 fn emit_staged_queue(app: &AppHandle, event: &str, staged: &StagedQueue) {
     let items = staged
         .lock()
         .map(|queue| staged_items(&queue))
         .unwrap_or_default();
-    let _ = app.emit(event, json!({"type": "stagedQueue", "items": items}));
+    emit_ai_event(app, event, json!({"type": "stagedQueue", "items": items}));
 }
 
 /// RPC user 消息的文本形态：纯文本消息 content 是字符串，带图消息是 text/image 块数组。
@@ -900,7 +917,7 @@ impl AiManager {
                                     // 重置终态抑制，否则回合结束 agent_settled 不再发 done、
                                     // 同回合后续失败也被去重吞掉，前端将永久卡在生成态
                                     terminal_emitted = false;
-                                    let _ = app2.emit(&event, json!({"type": "delta", "text": delta}));
+                                    emit_ai_event(&app2, &event, json!({"type": "delta", "text": delta}));
                                 }
                             }
                             // 思维链增量：仅用于前端「深度思考 n 秒」临时预览（第二行横向滚动），
@@ -908,13 +925,13 @@ impl AiManager {
                             Some("thinking_delta") => {
                                 if let Some(delta) = ae.get("delta").and_then(serde_json::Value::as_str) {
                                     if !delta.is_empty() {
-                                        let _ = app2.emit(&event, json!({"type": "thinking", "text": delta}));
+                                        emit_ai_event(&app2, &event, json!({"type": "thinking", "text": delta}));
                                     }
                                 }
                             }
                             // 思维链结束：通知前端立即移除预览组件（正文开始前的空档显示「正在输入」）
                             Some("thinking_end") => {
-                                let _ = app2.emit(&event, json!({"type": "thinkingEnd"}));
+                                emit_ai_event(&app2, &event, json!({"type": "thinkingEnd"}));
                             }
                             // 生成出错（type=error 也在 message_update 信封里）
                             Some("error") => {
@@ -930,7 +947,7 @@ impl AiManager {
                                     .and_then(serde_json::Value::as_str)
                                     .or_else(|| ae.get("error").and_then(serde_json::Value::as_str))
                                     .unwrap_or("AI 回复出错");
-                                let _ = app2.emit(&event, json!({"type": "error", "message": msg}));
+                                emit_ai_event(&app2, &event, json!({"type": "error", "message": msg}));
                                 notify_corruption();
                             }
                             // toolcall_* 等丢弃
@@ -944,12 +961,12 @@ impl AiManager {
                         busy2.store(false, Ordering::SeqCst);
                         if !terminal_emitted {
                             terminal_emitted = true;
-                            let _ = app2.emit(&event, json!({"type": "done"}));
+                            emit_ai_event(&app2, &event, json!({"type": "done"}));
                         } else {
                             // 本回合已发过终态 error（turn_start 后不再补发 done）：前端据此把
                             // 已流出的正文定稿落盘。没有这个信号，正文只活在内存流式气泡里，
                             // 下一条消息/切会话/退出都会把它丢掉（「最后一段输出被吞」）。
-                            let _ = app2.emit(&event, json!({"type": "settled"}));
+                            emit_ai_event(&app2, &event, json!({"type": "settled"}));
                         }
                     }
                     // 瞬时错误自动重试（pi retry.enabled 默认开：429/过载/5xx）。重试期间
@@ -959,7 +976,7 @@ impl AiManager {
                         busy2.store(true, Ordering::SeqCst);
                         let attempt = ev.get("attempt").and_then(serde_json::Value::as_u64).unwrap_or(0);
                         let max = ev.get("maxAttempts").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                        let _ = app2.emit(
+                        emit_ai_event(&app2,
                             &event,
                             json!({"type": "tool", "tool": "自动重试", "label": format!("第{attempt}/{max}次，模型瞬时错误")}),
                         );
@@ -1046,7 +1063,7 @@ impl AiManager {
                                     },
                                 );
                             }
-                            let _ = app2.emit(
+                            emit_ai_event(&app2,
                                 &event,
                                 json!({"type": "actionStart", "toolCallId": tool_call_id, "tool": tool, "args": args}),
                             );
@@ -1062,7 +1079,7 @@ impl AiManager {
                                 })
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("");
-                            let _ = app2.emit(&event, json!({"type": "tool", "tool": tool, "label": label}));
+                            emit_ai_event(&app2, &event, json!({"type": "tool", "tool": tool, "label": label}));
                         }
                     }
                     "tool_execution_end" => {
@@ -1209,7 +1226,7 @@ impl AiManager {
                                 .or_else(|| ev.get("errorMessage").and_then(serde_json::Value::as_str))
                                 .unwrap_or(if is_error { "动作执行失败" } else { "" })
                                 .to_string();
-                            let _ = app2.emit(
+                            emit_ai_event(&app2,
                                 &event,
                                 json!({"type": "actionEnd", "toolCallId": tool_call_id, "tool": tool, "isError": is_error, "result": result}),
                             );
@@ -1270,7 +1287,7 @@ impl AiManager {
                                     timeline_user_summary(&item.prompt),
                                     Some(item.prompt.clone()),
                                 );
-                                let _ = app2.emit(
+                                emit_ai_event(&app2,
                                     &event,
                                     json!({
                                         "type": "stagedDelivered",
@@ -1282,11 +1299,11 @@ impl AiManager {
                             }
                             // 普通 prompt、恢复的 followUp 与新挂载窗口也需要建立接收气泡；
                             // 已有 pending 的前端会忽略，本地显式停止的会话不会复活。
-                            let _ = app2.emit(&event, json!({"type": "runStarted"}));
+                            emit_ai_event(&app2, &event, json!({"type": "runStarted"}));
                         }
                         if role == Some("assistant") && text_started {
                             text_started = false;
-                            let _ = app2.emit(&event, json!({"type": "segment"}));
+                            emit_ai_event(&app2, &event, json!({"type": "segment"}));
                         }
                         if terminal_emitted {
                             continue;
@@ -1304,7 +1321,7 @@ impl AiManager {
                                 .and_then(|m| m.get("errorMessage"))
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("AI 回复出错");
-                            let _ = app2.emit(&event, json!({"type": "error", "message": emsg}));
+                            emit_ai_event(&app2, &event, json!({"type": "error", "message": emsg}));
                             notify_corruption();
                         }
                     }
@@ -1327,7 +1344,7 @@ impl AiManager {
                                 .and_then(|m| m.get("errorMessage"))
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("AI 回复出错");
-                            let _ = app2.emit(&event, json!({"type": "error", "message": emsg}));
+                            emit_ai_event(&app2, &event, json!({"type": "error", "message": emsg}));
                             notify_corruption();
                         }
                     }
@@ -1373,7 +1390,7 @@ impl AiManager {
                             settled = true;
                             trace_flush_output(&store2, &project_id2, &key2, &mut output_buf);
                             busy2.store(false, Ordering::SeqCst);
-                            let _ = app2.emit(&event, json!({"type": "error", "message": err_message(&ev)}));
+                            emit_ai_event(&app2, &event, json!({"type": "error", "message": err_message(&ev)}));
                             notify_corruption();
                         }
                     }
@@ -1410,7 +1427,7 @@ impl AiManager {
                                     .and_then(serde_json::Value::as_str)
                                     .or_else(|| ae.get("error").and_then(serde_json::Value::as_str))
                                     .unwrap_or("AI 回复出错");
-                                let _ = app2.emit(&event, json!({"type": "error", "message": msg}));
+                                emit_ai_event(&app2, &event, json!({"type": "error", "message": msg}));
                                 notify_corruption();
                             }
                         }
@@ -1421,13 +1438,13 @@ impl AiManager {
             trace_flush_output(&store2, &project_id2, &key2, &mut output_buf);
             busy2.store(false, Ordering::SeqCst);
             if !settled && !killed2.load(Ordering::SeqCst) {
-                let _ = app2.emit(
+                emit_ai_event(&app2,
                     &event,
                     json!({"type": "error", "message": "pi 进程异常退出"}),
                 );
                 notify_corruption();
                 // 进程崩溃不会再有 agent_settled：补发收尾信号，让前端把已流出的正文定稿落盘
-                let _ = app2.emit(&event, json!({"type": "settled"}));
+                emit_ai_event(&app2, &event, json!({"type": "settled"}));
             }
             // stdout 关闭后，所有未完成的 steering/clear_queue 等待者立即失败，
             // 不让 Tauri 命令永久挂起；未投递卡片随进程生命周期结束清除。
@@ -1696,7 +1713,7 @@ fn handle_extension_ui_request(
             "kind": "ask_request",
             "detail": format!("AI 向用户提问（{} 个问题）", count),
         }));
-        let _ = app2.emit(
+        emit_ai_event(app2,
             event,
             json!({
                 "type": "ask",
@@ -1730,7 +1747,7 @@ fn handle_extension_ui_request(
             "detail": format!("AI 请求用户确认: {question}"),
             }),
         );
-        let _ = app2.emit(
+        emit_ai_event(app2,
             event,
             json!({
                 "type": "confirm",
@@ -1757,7 +1774,7 @@ fn handle_extension_ui_request(
             "kind": "mode_request",
             "detail": format!("AI 申请切换到工作模式: {reason}"),
         }));
-        let _ = app2.emit(
+        emit_ai_event(app2,
             event,
             json!({
                 "type": "approval",
@@ -1803,7 +1820,7 @@ fn handle_extension_ui_request(
             "kind": "db_request",
             "detail": format!("动作={action} 意图={intent} 摘要={summary}"),
         }));
-        let _ = app2.emit(
+        emit_ai_event(app2,
             event,
             json!({
                 "type": "approval",
@@ -1943,7 +1960,7 @@ fn handle_extension_ui_request(
                                 e.plan = Some(p.clone());
                             }
                         }
-                        let _ = app2.emit(event, ev_json);
+                        emit_ai_event(app2, event, ev_json);
                         return;
                     }
                     // 危险 / 影响 unbounded（无法保证完整备份）：照常人工审批
@@ -2013,7 +2030,7 @@ fn handle_extension_ui_request(
         if let Some(p) = &deterministic_plan {
             ev_json["impact"] = impact_event_json(p);
         }
-        let _ = app2.emit(event, ev_json);
+        emit_ai_event(app2, event, ev_json);
     }
     // 其余 UI 请求（notify/setStatus 等）不转发也不响应（fire-and-forget）
 }
@@ -2735,7 +2752,7 @@ fn notify_session_corruption(
             guard.insert(key.clone(), std::time::Instant::now());
         }
         crate::trace::log(&key, "session_corruption_repaired", json!({"detail": msg, "report": found}));
-        let _ = app.emit(&format!("ai:event:{key}"), json!({"type": "notice", "message": msg}));
+        emit_ai_event(&app, &format!("ai:event:{key}"), json!({"type": "notice", "message": msg}));
     });
 }
 
@@ -2778,12 +2795,12 @@ pub async fn ai_chat(
                 crate::ai_repair::report_fixes(&report),
             );
             crate::trace::log(&key, "session_auto_repaired", json!({"detail": msg, "report": report}));
-            let _ = app.emit(&format!("ai:event:{key}"), json!({"type": "notice", "message": msg}));
+            emit_ai_event(&app, &format!("ai:event:{key}"), json!({"type": "notice", "message": msg}));
         }
         Ok(None) => {}
         Err(error) => {
             crate::trace::log(&key, "session_auto_repair_failed", json!({"error": error}));
-            let _ = app.emit(
+            emit_ai_event(&app,
                 &format!("ai:event:{key}"),
                 json!({"type": "notice", "message": format!("会话历史自动修复失败（本次仍按原文件发送）：{error}")}),
             );
@@ -3256,7 +3273,7 @@ pub async fn ai_cancel_steer(
                 .lock()
                 .map_err(|e| e.to_string())?
                 .retain(|queued| queued.id != item.id);
-            let _ = app.emit(
+            emit_ai_event(&app,
                 &format!("ai:event:{key}"),
                 json!({
                     "type": "stagedError",

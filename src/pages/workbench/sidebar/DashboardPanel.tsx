@@ -2,12 +2,14 @@
  * 仪表盘侧栏面板(React 版,新建) —— 对照 .proto/ 无原型(新功能)。
  * 每个项目一个 <项目根>/.aishell/dashboard/dashboard.py:Rust 渲染管线执行脚本(复用 pysdk),
  * 组件 spec 经 dashboard_render 命令返回,本面板渲染 备忘录/markdown 文本/只读表格/图片/echarts 图表。
- * - 数据流:dashboardRender → 本地 state;wbEvents 'project-changed' 与 onDashboardChanged(AI reload/memo 保存广播)触发重载;
+ * - 数据流:dashboardRender → 本地 state;wbEvents 'project-changed' 与 onDashboardChanged(AI reload 广播)触发重载;
+ *   备忘录保存**不**触发重载(保存即生效,见下方版本号说明);
  * - 渐进帧合并:采集期间每帧只含「已声明的组件」,按 id 合并到已显示内容上(卸载后置:本帧未声明的组件保留,
  *   内容未变复用旧对象,图表不重建);删除/改序由最终结果整体替换生效,避免刷新时组件先消失再逐个回来;
  * - 自动刷新:spec.meta.refreshSeconds 声明间隔 + 头部 play/pause 开关(默认开);脚本失败保留上次 spec、顶部行内报错;
  * - 备忘录组件:顶部可编辑表格(table.json,记账号/密码等;单元格失焦保存、行列操作即时保存) + 下方备忘文本(memo.md);
- *   服务器内容回流时未脏才跟随,防打字被覆盖;SDK 声明的 table 组件才是只读的;
+ *   保存后不重跑脚本(每次编辑都重渲染会让面板卡在采集并回滚未落笔的改动);服务器内容回流时未脏才跟随,
+ *   且以 savedAt(memo.md/table.json 的 mtime)丢弃「早于本地保存」的陈旧渲染结果;SDK 声明的 table 组件才是只读的;
  * - 「定制仪表盘」:promptDialog 收集需求 → wbHandles.ai.startConversation 发任务(AI 经 dashboard 技能 +
  *   dashboard_reload/dashboard_view 工具迭代);
  * - 图表基底配色:echarts 无主题时是亮色皮肤,在暗色卡片上网格线过亮、坐标轴数字过暗,故由面板按设计变量
@@ -60,24 +62,32 @@ function decodeBase64(b64: string): string {
 }
 
 /* ---------- 备忘录顶部可编辑表格:记录账号/密码等关键信息;单元格失焦保存,行列操作即时保存 ---------- */
-function EditTable({ projectId, columns, rows }: {
+function EditTable({ projectId, columns, rows, savedAt }: {
   projectId: string;
   columns: { key: string; title: string }[];
   rows: Record<string, string>[];
+  savedAt?: number;
 }): JSX.Element {
   const [draft, setDraft] = useState({ columns, rows });
   const [base, setBase] = useState({ columns, rows });
-  // 服务器回流(AI 改了 table.json / 他处保存):本地未脏才跟随,防正在编辑的内容被覆盖
+  /* 已采纳/已保存到的版本（memo.md+table.json 的 mtime）：一次渲染要等脚本采集完才送达
+     面板，期间用户保存的单元格不能被「更早开始、更晚到达」的结果回滚，故整帧忽略 */
+  const versionRef = useRef(savedAt ?? 0);
+  // 服务器回流(AI 改了 table.json / 他处保存):版本前进且本地未脏才跟随,防正在编辑的内容被覆盖
   useEffect(() => {
+    const version = savedAt ?? 0;
+    if (version < versionRef.current) return;
+    versionRef.current = version;
     if (JSON.stringify(draft) !== JSON.stringify(base)) return;
     if (columns === base.columns && rows === base.rows) return;
     setBase({ columns, rows });
     setDraft({ columns, rows });
-  }, [columns, rows, draft, base]);
+  }, [columns, rows, savedAt, draft, base]);
 
   const persist = async (next: { columns: { key: string; title: string }[]; rows: Record<string, string>[] }): Promise<void> => {
     try {
-      await dashboardSaveTable(projectId, next.columns, next.rows);
+      const version = await dashboardSaveTable(projectId, next.columns, next.rows);
+      versionRef.current = Math.max(versionRef.current, version);
       setBase(next);
     } catch (err) {
       toast(`表格保存失败: ${String(err)}`, 'error');
@@ -151,19 +161,25 @@ function EditTable({ projectId, columns, rows }: {
 }
 
 /* ---------- 备忘文本:失焦保存;服务器回流未脏才跟随 ---------- */
-function MemoText({ projectId, content }: { projectId: string; content: string }): JSX.Element {
+function MemoText({ projectId, content, savedAt }: { projectId: string; content: string; savedAt?: number }): JSX.Element {
   const [draft, setDraft] = useState(content);
   const [base, setBase] = useState(content);
+  // 版本语义同 EditTable:早于本地保存的渲染结果整体忽略
+  const versionRef = useRef(savedAt ?? 0);
   useEffect(() => {
+    const version = savedAt ?? 0;
+    if (version < versionRef.current) return;
+    versionRef.current = version;
     if (content !== base) {
       setBase(content);
       setDraft((d) => (d === base ? content : d));
     }
-  }, [content, base]);
+  }, [content, savedAt, base]);
   const save = async (): Promise<void> => {
     if (draft === base) return;
     try {
-      await dashboardSaveMemo(projectId, draft);
+      const version = await dashboardSaveMemo(projectId, draft);
+      versionRef.current = Math.max(versionRef.current, version);
       setBase(draft);
     } catch (err) {
       toast(`备忘录保存失败: ${String(err)}`, 'error');
@@ -344,8 +360,8 @@ function ComponentCard({ projectId, comp }: { projectId: string; comp: Dashboard
     case 'memo':
       body = (
         <>
-          <EditTable projectId={projectId} columns={comp.columns ?? []} rows={(comp.rows ?? []) as Record<string, string>[]} />
-          <MemoText projectId={projectId} content={comp.content ?? ''} />
+          <EditTable projectId={projectId} columns={comp.columns ?? []} rows={(comp.rows ?? []) as Record<string, string>[]} savedAt={comp.savedAt} />
+          <MemoText projectId={projectId} content={comp.content ?? ''} savedAt={comp.savedAt} />
         </>
       );
       break;

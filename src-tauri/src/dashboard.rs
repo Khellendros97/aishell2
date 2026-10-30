@@ -2,9 +2,10 @@
 //! 脚本复用 pysdk（ssh/sftp/db）采集数据，经 `aishell.dashboard` 声明组件（文本/表格/图片/图表），
 //! 组件 spec 经 SDK 桥 dashboard_emit 推回本模块，侧栏「仪表盘」面板据此渲染。
 //! 对照 .proto/ 交互规格：无对应条目（新功能）；与后端接口点：
-//! - 前端命令 dashboard_render / dashboard_save_memo（api.ts 封装）；
+//! - 前端命令 dashboard_render / dashboard_save_memo / dashboard_save_table（api.ts 封装）；
 //! - AI 工具 dashboard_reload / dashboard_view（ai.rs run_internal_action 两臂）；
-//! - 渲染成功后 emit「dashboard:changed」事件（模式照 sftp:progress），面板监听即时刷新。
+//! - 脚本渲染成功（AI reload）后 emit「dashboard:changed」事件（模式照 sftp:progress），面板监听即时刷新；
+//!   备忘录/表格保存**不**广播（否则每次编辑都要重跑秒级脚本，还会把刚存的内容回滚）。
 
 use std::collections::HashMap;
 use std::fs;
@@ -153,6 +154,21 @@ fn read_memo(dir: &Path) -> String {
     fs::read_to_string(dir.join(MEMO_FILE)).unwrap_or_default()
 }
 
+/// 备忘录/表格的最后修改时间（unix 毫秒，取两者较大值）。
+/// 渲染是秒级的：脚本运行期间用户可能保存单元格，而渲染结果要到跑完才送达面板；
+/// 前端拿这个版本号丢弃「早于本地保存」的陈旧结果（否则刚存的单元格会被回滚）。
+fn memo_saved_at(dir: &Path) -> u64 {
+    fn mtime_ms(path: PathBuf) -> u64 {
+        fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    mtime_ms(dir.join(MEMO_FILE)).max(mtime_ms(dir.join(REC_TABLE_FILE)))
+}
+
 /// 可编辑表格列（前端编辑时 key 唯一；title 展示）。
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -184,12 +200,22 @@ fn read_rec_table(dir: &Path) -> (Vec<RecTableColumn>, Vec<std::collections::Has
 
 /// 备忘录组件（固定在 spec 头部；脚本无法删除，AI 可直接编辑 memo.md/table.json）。
 /// 顶部是可编辑表格（columns/rows，用户记账号密码等），下方是备忘文本（content）。
+/// savedAt = 两个文件的最后修改时间（见 memo_saved_at，前端据此丢弃陈旧结果）。
 fn memo_component(
     content: String,
     columns: Vec<RecTableColumn>,
     rows: Vec<std::collections::HashMap<String, String>>,
+    saved_at: u64,
 ) -> Value {
-    json!({"type": "memo", "id": "memo", "title": "备忘录", "content": content, "columns": columns, "rows": rows})
+    json!({"type": "memo", "id": "memo", "title": "备忘录", "content": content,
+           "columns": columns, "rows": rows, "savedAt": saved_at})
+}
+
+/// 现读备忘录组件（渐进帧与最终结果共用：每帧都现读，采集期间用户的保存不会在
+/// 后续帧里被渲染开始时的旧快照覆盖）。
+fn read_memo_component(dir: &Path) -> Value {
+    let (cols, rows) = read_rec_table(dir);
+    memo_component(read_memo(dir), cols, rows, memo_saved_at(dir))
 }
 
 /// 渲染仪表盘：执行 dashboard.py（SDK 桥注入）→ 取组件 spec → 头部合并备忘录。
@@ -230,12 +256,11 @@ async fn render_inner(
             refreshed_at: refreshed_at(),
         })
     };
-    // 备忘录在渲染开始时读一次（渐进转发的每帧与最终结果共用，采集期间编辑下次渲染生效）
-    let (memo_cols, memo_rows) = read_rec_table(&dir);
-    let memo = memo_component(read_memo(&dir), memo_cols, memo_rows);
     // 渐进渲染：脚本每声明一个组件（aishell.dashboard 声明即 emit），桥实时转发到本通道，
     // 转发任务合并备忘录后经 dashboard:progress 事件推给面板——面板边采集边出内容，
-    // 不再等整个脚本跑完才一次性渲染
+    // 不再等整个脚本跑完才一次性渲染。
+    // 备忘录每帧现读（见 read_memo_component）：脚本秒级采集期间用户可能保存单元格，
+    // 用渲染开始时的快照会把刚存的内容在后续帧/最终结果里覆盖回去
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let bridge = match PySdkBridge::start(Arc::clone(actions), project_id, DASHBOARD_SESSION, Some(progress_tx)).await
     {
@@ -243,13 +268,14 @@ async fn render_inner(
         Err(e) => return fail(e),
     };
     let forward = {
-        let memo = memo.clone();
+        let dir = dir.clone();
         let pid = project_id.to_string();
         tokio::spawn(async move {
             while let Some(mut spec) = progress_rx.recv().await {
+                let memo = read_memo_component(&dir);
                 if let Some(components) = spec.get_mut("components").and_then(Value::as_array_mut)
                 {
-                    components.insert(0, memo.clone());
+                    components.insert(0, memo);
                 }
                 if let Some(app) = APP.get() {
                     let _ = app.emit("dashboard:progress", json!({ "projectId": pid, "spec": spec }));
@@ -299,7 +325,8 @@ async fn render_inner(
             )
         }
     };
-    // 备忘录固定合并到组件头部（复用渲染开始时读的内容，与渐进帧一致）
+    // 备忘录固定合并到组件头部（结束时现读，采集期间的编辑已经落盘，直接反映）
+    let memo = read_memo_component(&dir);
     if let Some(components) = spec.get_mut("components").and_then(Value::as_array_mut) {
         components.insert(0, memo);
     } else {
@@ -437,26 +464,29 @@ pub async fn dashboard_render(
     render(&actions, &store, &project_id).await
 }
 
+/// 保存备忘录文本：返回新的 savedAt（前端据此丢弃早于本次保存的陈旧渲染结果）。
+/// **不广播 dashboard:changed**：备忘录不进脚本输出，重跑整个脚本只会让面板卡在
+/// 「正在采集」并回滚刚保存的内容（编辑即时生效由面板本地状态保证）。
 #[tauri::command]
 pub async fn dashboard_save_memo(
     store: State<'_, Arc<Store>>,
     project_id: String,
     content: String,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let dir = dashboard_dir(&store, &project_id)?;
     write_atomic(&dir.join(MEMO_FILE), &content)?;
-    emit_changed(&project_id);
-    Ok(())
+    Ok(memo_saved_at(&dir))
 }
 
 /// 保存备忘录顶部的可编辑表格（整表覆盖写，原子；容量上限防误写撑爆配置）。
+/// 同样不广播重渲染，返回新的 savedAt。
 #[tauri::command]
 pub async fn dashboard_save_table(
     store: State<'_, Arc<Store>>,
     project_id: String,
     columns: Vec<RecTableColumn>,
     rows: Vec<std::collections::HashMap<String, String>>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if columns.len() > REC_TABLE_MAX_COLUMNS {
         return Err(format!("表格列数超过上限（{REC_TABLE_MAX_COLUMNS}）"));
     }
@@ -480,8 +510,7 @@ pub async fn dashboard_save_table(
     let body = serde_json::to_string(&json!({ "columns": columns, "rows": rows }))
         .map_err(|e| format!("表格序列化失败：{e}"))?;
     write_atomic(&dir.join(REC_TABLE_FILE), &body)?;
-    emit_changed(&project_id);
-    Ok(())
+    Ok(memo_saved_at(&dir))
 }
 
 // ---------------------------------------------------------------- tests
@@ -582,11 +611,16 @@ mod tests {
         assert_eq!(read_memo(&dir), "更新后");
         let cols = vec![RecTableColumn { key: "k".to_string(), title: "项".to_string() }];
         let rows = vec![std::collections::HashMap::from([("k".to_string(), "v".to_string())])];
-        let c = memo_component("内容".to_string(), cols, rows);
+        let c = memo_component("内容".to_string(), cols, rows, 42);
         assert_eq!(c["type"], "memo");
         assert_eq!(c["content"], "内容");
         assert_eq!(c["columns"][0]["key"], "k");
         assert_eq!(c["rows"][0]["k"], "v");
+        assert_eq!(c["savedAt"], 42, "备忘录需带版本号供前端丢弃陈旧渲染结果");
+        // savedAt 跟随文件修改时间前进（保存后立刻读回应不小于写入前）
+        let before = memo_saved_at(&dir);
+        write_atomic(&dir.join(REC_TABLE_FILE), "{\"columns\":[],\"rows\":[]}").unwrap();
+        assert!(memo_saved_at(&dir) >= before);
     }
 
     #[test]
@@ -604,7 +638,7 @@ mod tests {
                 "components": [
                     memo_component("备忘".to_string(),
                         vec![RecTableColumn { key: "a".to_string(), title: "A".to_string() }],
-                        vec![std::collections::HashMap::from([("a".to_string(), "1".to_string())])]),
+                        vec![std::collections::HashMap::from([("a".to_string(), "1".to_string())])], 0),
                     {"type": "table", "id": "load", "title": "负载",
                      "columns": [{"key": "a", "title": "A"}], "rows": [{"a": 1}, {"a": 2}]},
                     {"type": "image", "id": "img", "title": "图", "mime": "image/svg+xml", "data": ""},
