@@ -218,6 +218,11 @@ pub struct Settings {
     /// （敏感命令由 command_history.rs 后端过滤，不进历史）。旧配置无此字段时按开启处理。
     #[serde(default = "default_true")]
     pub command_history_enabled: bool,
+    /// 终端关闭前执行命令：关闭终端标签/重连会话或退出 AIShell 时，先向仍在运行的
+    /// 本地/SSH 终端发送该命令（如 exit、logout），等待约 0.5 秒后再关闭会话；
+    /// 空串表示不执行（默认）。旧配置无此字段时按空串处理。
+    #[serde(default)]
+    pub terminal_close_command: String,
 }
 
 /// 全新安装（无 aishell.json）默认值：自动备份远程文件与自动切换工作区域按开启。
@@ -241,6 +246,7 @@ impl Default for Settings {
             file_open_mode: FileOpenMode::default(),
             close_to_tray: false,
             command_history_enabled: true,
+            terminal_close_command: String::new(),
         }
     }
 }
@@ -3860,6 +3866,7 @@ mod tests {
                 file_open_mode: crate::store::FileOpenMode::default(),
                 close_to_tray: false,
                 command_history_enabled: true,
+                terminal_close_command: String::new(),
             },
             credentials: vec![
                 Credential {
@@ -6987,6 +6994,7 @@ mod tests {
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
                     command_history_enabled: true,
+                    terminal_close_command: String::new(),
                 },
                 Some("sk-test-key"),
                 None,
@@ -7188,6 +7196,7 @@ mod tests {
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
                     command_history_enabled: true,
+                    terminal_close_command: String::new(),
                 },
                 None,
                 Some("bsk-1"),
@@ -8349,6 +8358,45 @@ mod tests {
                 .settings()
                 .command_history_enabled,
             "关闭状态应持久化"
+        );
+    }
+
+    /// 终端关闭前执行命令：全新默认为空串（不执行）；设置后持久化回读；
+    /// 旧配置无 terminalCloseCommand 字段按空串解析（保持既有行为）。
+    #[test]
+    fn terminal_close_command_defaults_empty_and_round_trips() {
+        let config = temp_config_dir("terminal-close-command");
+        let store = test_store(config.clone());
+        assert!(
+            store.settings().terminal_close_command.is_empty(),
+            "全新默认应为空串（不执行）"
+        );
+        let mut settings = store.settings().clone();
+        settings.terminal_close_command = "exit".to_string();
+        store.save_settings(settings, None, None).unwrap();
+        assert_eq!(store.settings().terminal_close_command, "exit");
+        assert_eq!(
+            test_store(config.clone()).settings().terminal_close_command,
+            "exit",
+            "命令应持久化"
+        );
+        // 删掉字段模拟旧配置，重新装载按空串处理
+        let state_path = config.join(STATE_FILE);
+        let raw = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("settings")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("terminalCloseCommand");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let reloaded = test_store(config);
+        assert!(
+            reloaded.settings().terminal_close_command.is_empty(),
+            "旧配置无 terminalCloseCommand 字段默认空串"
         );
     }
 

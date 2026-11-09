@@ -84,10 +84,11 @@ pub(crate) fn disable_webview2_browser_keys(win: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 pub(crate) fn disable_webview2_browser_keys(_win: &tauri::WebviewWindow) {}
 
-/// 退出收尾（最后一个窗口销毁时执行一次）：杀 AI 会话；仍在录制的终端补写「程序退出」
-/// 结束行（前端 JS 随 webview 消亡，term_record_stop 不会到来，BufWriter 缓冲也会因此
-/// 丢失）；「AIShell 启动时自动启动隧道」关闭时把所有隧道置为禁用，下次启动不再自动
-/// 恢复（设置-功能特性 tunnel_auto_start，见 tunnel.rs recover）。
+/// 退出收尾（最后一个窗口销毁时执行一次）：向所有仍在运行的终端发送「终端关闭前执行
+/// 命令」（设置-功能特性-终端，空串不执行）并等待命令执行；杀 AI 会话；仍在录制的终端
+/// 补写「程序退出」结束行（前端 JS 随 webview 消亡，term_record_stop 不会到来，BufWriter
+/// 缓冲也会因此丢失）；「AIShell 启动时自动启动隧道」关闭时把所有隧道置为禁用，下次启动
+/// 不再自动恢复（设置-功能特性 tunnel_auto_start，见 tunnel.rs recover）。
 /// 主窗口与 AI 分离窗口（ai_window.rs）共用：AI 分离后双窗口都可能最后关闭——
 /// 主窗口先关而分离窗口还在时跳过清理（分离窗口的 AI 会话继续存活），由最后销毁的
 /// 窗口兜底执行。
@@ -104,9 +105,13 @@ pub(crate) fn exit_cleanup_if_last_window(app: &tauri::AppHandle, dying_label: &
     {
         return;
     }
+    let store = app.state::<Arc<store::Store>>();
+    // 终端关闭前执行命令：前端标签级 cleanup（term_close）随 webview 消亡不会到来，
+    // 程序退出必须由后端钩子兜底；命令发送后短暂等待，让 exit 等命令先执行完。
+    app.state::<Arc<term::TermManager>>()
+        .run_close_commands_on_exit(&store.settings().terminal_close_command);
     app.state::<Arc<ai::AiManager>>().kill_all();
     app.state::<Arc<term::TermManager>>().finalize_all_recordings();
-    let store = app.state::<Arc<store::Store>>();
     if !store.settings().tunnel_auto_start {
         store.disable_all_tunnels();
     }

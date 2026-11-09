@@ -55,6 +55,7 @@ interface SysFields {
   notifyLongTasks: boolean;
   autoRecordTerminal: boolean;
   commandHistoryEnabled: boolean;
+  terminalCloseCommand: string;
   fileOpenMode: AppSettings['fileOpenMode'];
   closeToTray: boolean;
 }
@@ -66,7 +67,7 @@ const EMPTY_FIELDS: SysFields = {
   approvalMode: 'smart', autoBackup: false, mcpPort: '', compactServerList: false,
   sidebarDefault: 'explorer',
   tunnelAutoStart: true, notifyAi: true, notifyLongTasks: true, autoRecordTerminal: false,
-  commandHistoryEnabled: true,
+  commandHistoryEnabled: true, terminalCloseCommand: '',
   fileOpenMode: 'editor-first', closeToTray: false,
 };
 
@@ -224,6 +225,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyLongTasks: s.settings.notifyLongTasks ?? true,
       autoRecordTerminal: s.settings.autoRecordTerminal ?? false,
       commandHistoryEnabled: s.settings.commandHistoryEnabled ?? true,
+      terminalCloseCommand: s.settings.terminalCloseCommand ?? '',
       fileOpenMode: s.settings.fileOpenMode ?? 'editor-first',
       closeToTray: s.settings.closeToTray ?? false,
     });
@@ -333,6 +335,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyLongTasks: fields.notifyLongTasks,
       autoRecordTerminal: fields.autoRecordTerminal,
       commandHistoryEnabled: fields.commandHistoryEnabled,
+      terminalCloseCommand: fields.terminalCloseCommand.trim(),
       fileOpenMode: fields.fileOpenMode,
       closeToTray: fields.closeToTray,
     };
@@ -558,6 +561,17 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
                   onChange={(e) => { const checked = e.currentTarget.checked; setFields((f) => ({ ...f, commandHistoryEnabled: checked })); }}
                 />
                 <div className="hint">开启后，跨项目记录本地/SSH 终端中执行的单行命令，并在输入时显示历史补全（Tab 接受，Enter 仍执行）。疑似密码、令牌或 API Key 的输入不会记录；关闭后停止新记录和补全，已有历史可在命令面板输入 history 打开管理</div>
+              </div>
+              <div className="field">
+                <label>终端关闭前执行命令</label>
+                <input
+                  id="f-terminal-close-command"
+                  className="input mono"
+                  placeholder="exit"
+                  value={fields.terminalCloseCommand}
+                  onInput={(e) => { const v = e.currentTarget.value; setFields((f) => ({ ...f, terminalCloseCommand: v })); }}
+                />
+                <div className="hint">关闭终端标签、重连会话或退出 AIShell 时，先向仍在运行的本地/SSH 终端发送该命令（如 exit、logout），等待约 0.5 秒后再关闭会话；留空则不执行</div>
               </div>
             </fieldset>
             <fieldset className="llm-group">

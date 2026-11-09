@@ -353,6 +353,35 @@ impl Recorder {
     }
 }
 
+/* ---------------- 关闭前执行命令（设置-功能特性-终端） ---------------- */
+
+/// 关闭前执行命令的等待时间：命令写入终端后等 500ms 再强制关闭会话，
+/// 给本地 shell / 远端 shell 留出执行时间（exit、logout 等短命令足够）。
+const CLOSE_COMMAND_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 关闭前命令写入的超时上限：SSH 通道背压/远端无响应时写不进去也不能卡死关闭
+/// （标签关闭会拖住会话回收，程序退出会拖住进程退出）；超时按「未执行」处理。
+const CLOSE_COMMAND_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// 把「终端关闭前执行命令」配置规范化为可写入终端的字节串：
+/// 去首尾空白；空串 → None（不执行）；多行配置逐行以回车（\r）结尾，
+/// 兼容用户粘贴的 \r\n / \n 换行（终端里 \r 才是提交执行）。
+fn close_command_payload(command: &str) -> Option<String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let mut data = String::with_capacity(command.len() + 1);
+    for line in command.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        data.push_str(line);
+        data.push('\r');
+    }
+    (!data.is_empty()).then_some(data)
+}
+
 /* ---------------- 终端管理器 ---------------- */
 
 /// SSH 读循环攒批参数：达到字节上限或时间窗口任一条件即 flush。
@@ -665,18 +694,62 @@ impl TermManager {
     }
 
     /// 幂等：map 中不存在即视为已关闭。
-    pub async fn close(&self, id: &str) -> Result<(), String> {
+    /// 关闭前先执行「终端关闭前执行命令」（设置-功能特性-终端，空串不执行）：
+    /// 命令写入终端后等待 [`CLOSE_COMMAND_GRACE`]，再杀掉本地子进程 / 关闭 SSH channel。
+    pub async fn close(&self, id: &str, close_command: &str) -> Result<(), String> {
         let handle = {
             let mut map = self.map.lock().map_err(|e| e.to_string())?;
             map.remove(id)
         };
         if let Some(h) = handle {
+            if let Some(data) = close_command_payload(close_command) {
+                // 写入失败/超时（终端进程已退出、SSH 通道背压等）不等待，直接清理
+                let written = tokio::time::timeout(CLOSE_COMMAND_WRITE_TIMEOUT, h.write(&data))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                if written {
+                    tokio::time::sleep(CLOSE_COMMAND_GRACE).await;
+                }
+            }
             h.close().await;
         }
         // 前端 stopRecording 与本命令并发竞态兜底：close 先到时补写异常结束行再落盘
         // （record_stop 先到时 remove 得 None，结束行不会双写；此前裸 remove 缺结束行）
         let _ = self.finish_record(id, "===== 录制结束（终端已关闭） =====");
         Ok(())
+    }
+
+    /// 程序退出收尾：向所有仍在运行的终端发送「关闭前执行命令」并等待短暂时间，
+    /// 让 exit 等命令有机会执行后再由进程退出回收会话；空串命令直接返回（不阻塞退出）。
+    /// 由 lib.rs 的 WindowEvent::Destroyed 钩子同步调用（主线程，webview 已消亡，
+    /// 前端 React cleanup 不会再执行）：本地 PTY 同步写入，SSH 写入需要
+    /// `block_on` 到异步运行时完成（此时 tokio 运行时仍在运行）。
+    pub fn run_close_commands_on_exit(&self, command: &str) {
+        let Some(data) = close_command_payload(command) else {
+            return;
+        };
+        let handles: Vec<Arc<TermHandle>> = match self.map.lock() {
+            Ok(map) => map.values().cloned().collect(),
+            Err(_) => return,
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let mut sent = false;
+        for handle in &handles {
+            // 写入加超时兜底：远端无响应/通道背压时不能把退出流程卡死
+            let written = tauri::async_runtime::block_on(async {
+                tokio::time::timeout(CLOSE_COMMAND_WRITE_TIMEOUT, handle.write(&data))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false)
+            });
+            sent |= written;
+        }
+        if sent {
+            std::thread::sleep(CLOSE_COMMAND_GRACE);
+        }
     }
 
     /// 录制 tee：把一段终端输出追加到该终端的录制文件；未在录制 / 写失败均静默。
@@ -888,9 +961,13 @@ pub async fn term_resize(
 #[tauri::command]
 pub async fn term_close(
     manager: State<'_, Arc<TermManager>>,
+    store: State<'_, Arc<crate::store::Store>>,
     id: String,
 ) -> Result<(), String> {
-    manager.close(&id).await
+    // 「终端关闭前执行命令」（设置-功能特性-终端）：关闭标签/重连时由后端读取配置执行，
+    // 保证前端不传参、程序退出路径（lib.rs）与标签关闭路径读取同一份配置。
+    let command = store.settings().terminal_close_command;
+    manager.close(&id, &command).await
 }
 
 /// 开始录制：终端不存在报「终端不存在或已关闭」，已在录制报「该终端正在录制中」。
@@ -1127,5 +1204,24 @@ mod tests {
         }
         out.push_str(&String::from_utf8_lossy(&carry));
         assert_eq!(out, text);
+    }
+
+    /// 「终端关闭前执行命令」payload 规范化：空白/空串不执行；单行补回车；
+    /// 多行逐行回车；兼容用户粘贴的 \r\n 与多余空行（终端里 \r 才是提交执行）。
+    #[test]
+    fn close_command_payload_normalization() {
+        use super::close_command_payload;
+        assert_eq!(close_command_payload(""), None);
+        assert_eq!(close_command_payload("   \t\r\n "), None);
+        assert_eq!(close_command_payload("exit"), Some("exit\r".to_string()));
+        assert_eq!(close_command_payload("  exit  "), Some("exit\r".to_string()));
+        assert_eq!(
+            close_command_payload("cd /tmp\nexit\n"),
+            Some("cd /tmp\rexit\r".to_string())
+        );
+        assert_eq!(
+            close_command_payload("echo a\r\n\r\nexit"),
+            Some("echo a\rexit\r".to_string())
+        );
     }
 }
