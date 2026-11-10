@@ -82,6 +82,8 @@ const EMPTY_STATE: AppState = {
   browserProxy: { enabled: false, source: 'tunnel', tunnelId: null, host: '', port: 0 },
   browserFavorites: [],
   aiWindowGeometry: null,
+  recentProjects: [],
+  serverLastVisit: {},
 };
 
 /**
@@ -149,11 +151,14 @@ function collectFolderPaths(roots: readonly FolderNode[], out: string[] = []): s
   return out;
 }
 
-/** 节点的递归项目数（直属 + 全部子分类，组标题角标用） */
+/** 节点数量角标统计（直属 + 全部子分类，组标题角标用） */
 function countProjects(node: FolderNode): number {
   return node.projects.length
     + node.children.reduce((sum, c) => sum + countProjects(c), 0);
 }
+
+/** 欢迎页「最近打开」特殊分类最多展示的项目数（用户要求：最多 10 个） */
+const RECENT_GROUP_LIMIT = 10;
 
 export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   /* ---------- 渲染相关状态 ---------- */
@@ -164,6 +169,8 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   const [query, setQuery] = useState('');
   /** 展开状态的项目分类分组（键 = folder 值，空串 = 未分类）；默认全折叠 */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  /** 「最近打开」特殊分类的展开状态（不落盘：每个欢迎页实例默认展开） */
+  const [recentExpanded, setRecentExpanded] = useState(true);
   /** 列表视图中展开子表（绑定服务器）的项目 id */
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
   /** 拖拽中项目 id（.dragging 视觉态，随 React 渲染管理） */
@@ -281,7 +288,8 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   };
   const onGroupsDragOver = (e: DragEvent<HTMLDivElement>) => {
     const title = (e.target as HTMLElement).closest<HTMLElement>('.proj-group-title');
-    if (!e.dataTransfer || !title) return;
+    // 「最近打开」是虚拟分类（data-recent），不接受项目拖入（否则会被当成「未分类」投放）
+    if (!e.dataTransfer || !title || title.dataset.recent) return;
     if (!Array.from(e.dataTransfer.types).includes('application/x-aishell-project')) return;
     e.preventDefault(); // 声明可放置，drop 才会触发
     const folder = title.dataset.folder ?? '';
@@ -293,7 +301,8 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   };
   const onGroupsDrop = (e: DragEvent<HTMLDivElement>) => {
     const title = (e.target as HTMLElement).closest<HTMLElement>('.proj-group-title');
-    if (!e.dataTransfer || !title) return;
+    // 「最近打开」虚拟分类不接收拖拽（同 onGroupsDragOver）
+    if (!e.dataTransfer || !title || title.dataset.recent) return;
     e.preventDefault();
     setDropTarget(null);
     const id = e.dataTransfer.getData('application/x-aishell-project') || e.dataTransfer.getData('text/plain');
@@ -862,10 +871,25 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   ]).size;
   const showEmpty = loaded && projects.length === 0 && folderCount === 0;
   const showSearchEmpty = loaded && projects.length > 0 && filtered.length === 0;
-  // 「全部展开 / 全部折叠」单按钮：按当前状态切换，图标 = 目标动作（含未分类组）
+  /* 「最近打开」特殊分类：打开过的项目按 MRU 取前 10 个仍存在的项目；搜索态隐藏（搜索只展示命中树）。
+     数据源 = AppState.recentProjects（后端 touch_project_opened 维护，Workbench 打开项目时写入）。 */
+  const recentProjects = ((): Project[] => {
+    if (searching) return [];
+    const byId = new Map(projects.map((p) => [p.id, p] as const));
+    const out: Project[] = [];
+    for (const r of db.recentProjects ?? []) {
+      if (out.length >= RECENT_GROUP_LIMIT) break;
+      const p = byId.get(r.projectId);
+      if (p) out.push(p);
+    }
+    return out;
+  })();
+  // 「全部展开 / 全部折叠」单按钮：按当前状态切换，图标 = 目标动作（含未分类组与「最近打开」）
   const folderPaths = collectFolderPaths(folderTree);
   const allFolderKeys = ['', ...folderPaths];
-  const allExpanded = folderPaths.length > 0 && allFolderKeys.every((k) => expandedGroups.has(k));
+  const allExpanded = (folderPaths.length > 0 || recentProjects.length > 0)
+    && allFolderKeys.every((k) => expandedGroups.has(k))
+    && (!recentProjects.length || recentExpanded);
   const wsDir = db.settings.workspaceDir || '';
   /** 搜索态强制展开命中子树；平时按折叠状态 */
   const expandedOf = (path: string): boolean => searching || expandedGroups.has(path);
@@ -1071,10 +1095,12 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
             onClick={() => {
               if (allExpanded) {
                 setExpandedGroups(new Set());
+                setRecentExpanded(false);
                 persistGroupsExpanded(new Set());
               } else {
                 const next = new Set(allFolderKeys);
                 setExpandedGroups(next);
+                setRecentExpanded(true);
                 persistGroupsExpanded(next);
               }
             }}>
@@ -1115,6 +1141,23 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
         )}
 
         <div id="proj-groups" onDragOver={onGroupsDragOver} onDrop={onGroupsDrop}>
+          {/* 特殊分类「最近打开」：最近打开过的项目（最多 10 个，MRU 序）；虚拟分类不参与拖拽投放 */}
+          {recentProjects.length > 0 && (
+            <div className="proj-group">
+              <div
+                className="proj-group-title"
+                data-recent="1"
+                onClick={() => setRecentExpanded((v) => !v)}
+              >
+                <span className="pgt-folder"><Icon name="history" /></span>
+                <span className="pgt-name" title="最近打开过的项目（最多 10 个）">最近打开</span>
+                <span className="tag" title="最近打开过的项目数">{recentProjects.length}</span>
+              </div>
+              <div className={`proj-group-body${recentExpanded ? '' : ' hidden'}`}>
+                {renderGroupBody(recentProjects)}
+              </div>
+            </div>
+          )}
           {folderTree.map((n) => renderFolderNode(n, 0))}
           {/* 未分类组：不进树，固定渲染在最后（无项目时不渲染空壳） */}
           {(() => {

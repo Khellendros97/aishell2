@@ -210,6 +210,10 @@ impl SshManager {
         server_id: &str,
     ) -> Result<Arc<client::Handle<CliHandler>>, String> {
         let result = self.get_or_connect_inner(server_id, None).await;
+        // 服务器列表「最近访问」排序：成功连接/复用连接即记一次（store 内部 60s 节流落盘）
+        if result.is_ok() {
+            self.store.record_server_visit(server_id);
+        }
         // 连接失败也入时间线（排查「连不上」类问题正好需要）；成功事件在 insert_and_watch
         if let Err(e) = &result {
             self.timeline_event(

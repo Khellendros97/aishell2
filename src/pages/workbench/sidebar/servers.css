@@ -36,9 +36,16 @@
 .wbs-server-head .btn { flex: none; height: 22px; font-size: 11px; padding: 0 8px; }
 .wbs-server-head-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 
-/* 服务器搜索行：搜索框（持久元素，不随列表重建，避免输入焦点丢失） */
-.wbs-search { display: flex; align-items: center; gap: 6px; margin: 0 2px 8px; }
+/* 服务器搜索行：搜索框（持久元素，不随列表重建，避免输入焦点丢失）+ 排序方式下拉框 */
+.wbs-search { display: flex; align-items: stretch; gap: 6px; margin: 0 2px 8px; }
 .wbs-search .input { flex: 1; min-width: 0; }
+/* 排序方式下拉框：名称 / IP / 最近访问（宽度固定，与搜索框等高） */
+.wbs-server-sort {
+  flex: none; width: 84px; font-size: 11.5px; font-weight: 400; letter-spacing: 0;
+  text-transform: none; padding: 0 18px 0 7px;
+  background-position: right 6px center; background-size: 8px 5px;
+}
+.wbs-server-sort:hover { border-color: var(--border-strong); }
 
 /* 热门标签 chips 行（搜索框下方，点击切换 #tag 筛选） */
 .wbs-tags { display: flex; flex-wrap: wrap; gap: 4px; margin: -2px 2px 8px; }

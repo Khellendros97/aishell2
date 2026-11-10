@@ -61,6 +61,20 @@ interface JumpDraft { mode: 'create' | 'edit'; toggle: boolean; targets: JumpTar
 /** 删除服务器三模式:unbind = 仅解绑当前项目;server = 删配置;server+credential = 删配置+关联凭据 */
 type DelMode = 'unbind' | 'server' | 'server+credential';
 
+/** 服务器列表排序方式:名称 / IP / 最近访问(最近访问 = 后端记录的最后一次成功 SSH 连接时间) */
+type ServerSortMode = 'name' | 'host' | 'recent';
+
+/** 当前排序方式(模块级:跨面板切换保留;重启回到默认名称序,与文件资源管理器排序同语义) */
+let serverSortMode: ServerSortMode = 'name';
+
+function getServerSortMode(): ServerSortMode {
+  return serverSortMode;
+}
+
+function setServerSortMode(mode: ServerSortMode): void {
+  serverSortMode = mode;
+}
+
 /* ---------- 数据库连接配置弹窗(AI 受管查询通道) ----------
    列表视图 ↔ 表单视图(新增/编辑),密码永不回显;类型/端口/命令清单等共享常量见 ../db。 */
 interface DbFormState {
@@ -353,10 +367,19 @@ function DbConnectionsModal({ server, onClose }: { server: Server; onClose: () =
 /* ---------- 面板主体 ---------- */
 
 function ServersPanelBody(): JSX.Element {
-  /* 后端状态快照(服务器 + MCP 设备配置 + 紧凑布局设置 + 项目列表);挂载 / project-changed / aishell:data-changed 触发重拉 */
-  const [data, setData] = useState<{ servers: Server[]; credentials: Credential[]; mcpDevices: Record<string, McpDeviceConfig>; compact: boolean; projects: { id: string; name: string; serverIds: string[] }[] }>({ servers: [], credentials: [], mcpDevices: {}, compact: false, projects: [] });
+  /* 后端状态快照(服务器 + MCP 设备配置 + 紧凑布局设置 + 项目列表 + 服务器最近访问时间);
+     挂载 / project-changed / aishell:data-changed 触发重拉 */
+  const [data, setData] = useState<{ servers: Server[]; credentials: Credential[]; mcpDevices: Record<string, McpDeviceConfig>; compact: boolean; projects: { id: string; name: string; serverIds: string[] }[]; serverLastVisit: Record<string, number> }>({ servers: [], credentials: [], mcpDevices: {}, compact: false, projects: [], serverLastVisit: {} });
   const [reloadKey, setReloadKey] = useState(0);
   const [searchText, setSearchText] = useState('');
+  /* 排序方式(模块级事实源镜像;切换仅重排列表,不重新拉数据) */
+  const [sortMode, setSortModeState] = useState<ServerSortMode>(getServerSortMode);
+  const changeSort = (mode: ServerSortMode): void => {
+    setServerSortMode(mode);
+    setSortModeState(mode);
+    /* 最近访问时间由后端在 SSH 连接成功时记录,本面板不随连接刷新:切到「最近访问」时重拉一次最新时间戳 */
+    if (mode === 'recent') setReloadKey((k) => k + 1);
+  };
   /* 紧凑布局下已展开的服务器 id(默认全部折叠,点击卡片展开/收起) */
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
@@ -399,6 +422,7 @@ function ServersPanelBody(): JSX.Element {
           mcpDevices: state.mcpDevices ?? {},
           compact: state.settings.compactServerList ?? false,
           projects: state.projects.map((p) => ({ id: p.id, name: p.name, serverIds: p.serverIds })),
+          serverLastVisit: state.serverLastVisit ?? {},
         });
         // 同步 store 项目快照:欢迎页等外部页面可能改过绑定,而 store 里的 project 是保活内存单例
         // (bound 列表按 project.serverIds 过滤,不刷新则返回后仍按旧绑定渲染)
@@ -799,7 +823,7 @@ function ServersPanelBody(): JSX.Element {
 
   /* ---------- 渲染 ---------- */
   const project = useWorkbench((s) => s.project);
-  const { servers, credentials, mcpDevices, compact, projects } = data;
+  const { servers, credentials, mcpDevices, compact, projects, serverLastVisit } = data;
 
   const ids = project?.serverIds ?? [];
   const bound = servers.filter((s) => ids.includes(s.id));
@@ -807,6 +831,19 @@ function ServersPanelBody(): JSX.Element {
   const parsedQuery = parseSearchQuery(searchText);
   const q = searchText.trim().toLowerCase();
   const filtered = bound.filter((s) => matchServer(s, parsedQuery));
+  /* 排序(名称 / IP / 最近访问):最近访问取后端记录的最后一次成功 SSH 连接时间,未知按 0 排最后;
+     IP 用 numeric 排序让 10.0.0.2 排在 10.0.0.10 之前;同序按名称兜底保证稳定 */
+  const sorted = [...filtered];
+  if (sortMode === 'name') {
+    sorted.sort((a, b) => a.name.localeCompare(b.name, 'zh')
+      || a.host.localeCompare(b.host, 'zh', { numeric: true }));
+  } else if (sortMode === 'host') {
+    sorted.sort((a, b) => a.host.localeCompare(b.host, 'zh', { numeric: true })
+      || a.name.localeCompare(b.name, 'zh'));
+  } else {
+    sorted.sort((a, b) => (serverLastVisit[b.id] ?? 0) - (serverLastVisit[a.id] ?? 0)
+      || a.name.localeCompare(b.name, 'zh'));
+  }
   // 热门 tag chips：当前项目内被引用最多的标签，点击切换进/出搜索条件
   const hotTags = topTags(bound);
   const activeTags = parsedQuery.tags;
@@ -864,7 +901,7 @@ function ServersPanelBody(): JSX.Element {
           </div>
         </div>
 
-        {/* 搜索行:不随列表重建,避免输入焦点丢失 */}
+        {/* 搜索行:不随列表重建,避免输入焦点丢失;右侧为排序方式 */}
         <div className="wbs-search">
           <input
             className="input"
@@ -872,6 +909,17 @@ function ServersPanelBody(): JSX.Element {
             value={searchText}
             onChange={(e) => setSearchText(e.currentTarget.value)}
           />
+          <select
+            className="select wbs-server-sort"
+            title="排序方式：名称 / IP / 最近访问（最近访问 = 最近一次成功 SSH 连接的时间）"
+            aria-label="服务器排序方式"
+            value={sortMode}
+            onChange={(e) => changeSort(e.currentTarget.value as ServerSortMode)}
+          >
+            <option value="name">名称</option>
+            <option value="host">IP</option>
+            <option value="recent">最近访问</option>
+          </select>
         </div>
 
         {/* 热门标签 chips：被引用最多的几个 tag，点击追加/移除 #tag 筛选条件 */}
@@ -906,7 +954,7 @@ function ServersPanelBody(): JSX.Element {
               </div>
             )
           ) : (
-            filtered.map((s) => {
+            sorted.map((s) => {
               const lockTitle = s.locked
                 ? 'AI 远程操作已锁定，点击解锁（手动 SSH/SFTP 不受影响）'
                 : 'AI 远程操作未锁定，点击锁定（手动 SSH/SFTP 不受影响）';

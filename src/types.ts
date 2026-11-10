@@ -469,6 +469,13 @@ export interface AiWindowChangedEvent {
   sessionId?: string | null;
 }
 
+/** 最近打开的项目（store.rs RecentProject 对齐）：欢迎页「最近打开」分类的数据源 */
+export interface RecentProject {
+  projectId: string;
+  /** 最近一次打开时间（epoch millis） */
+  openedAt: number;
+}
+
 /** sessions: projectId -> ChatSession[] */
 export interface AppState {
   settings: Settings;
@@ -507,6 +514,10 @@ export interface AppState {
   browserFavorites: BrowserFavorite[];
   /** AI 分离窗口最近一次几何（物理像素，后端在分离窗口关闭时写回）；旧配置无此字段为 null */
   aiWindowGeometry: AiWindowGeometry | null;
+  /** 最近打开的项目（MRU，最新在前，最多 30 条；欢迎页「最近打开」展示前 10）；旧配置无此字段为空数组 */
+  recentProjects: RecentProject[];
+  /** 服务器最近一次成功连接时间：serverId → epoch millis（服务器列表「最近访问」排序）；旧配置无此字段为空对象 */
+  serverLastVisit: Record<string, number>;
 }
 
 /** AI 会话 trace 条目（trace.rs TraceEntry serde camelCase 对齐）：text 为后端已格式化的单行展示文本 */

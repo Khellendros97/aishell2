@@ -80,6 +80,8 @@ export const importXshellSessions = () => call<XshellImportResult>('import_xshel
 export const importXshellFromDir = (dir: string) =>
   call<XshellImportResult>('import_xshell_from_dir', { dir });
 export const upsertProject = (project: Project) => call<void>('upsert_project', { project });
+/** 记录一次项目打开（欢迎页「最近打开」MRU；项目不存在时后端返回中文错误） */
+export const touchProjectOpened = (projectId: string) => call<void>('touch_project_opened', { projectId });
 export const deleteProject = (id: string) => call<void>('delete_project', { id });
 /** path 为 null 时回退到 <workspaceDir>/<name>；返回最终项目路径 */
 export const ensureProjectDirs = (path: string | null, name: string) =>

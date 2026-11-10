@@ -1061,6 +1061,31 @@ pub struct AiWindowGeometry {
     pub height: u32,
 }
 
+/// 最近打开的项目（MRU 记录，由 [`Store::touch_project_opened`] 维护；欢迎页「最近打开」分类展示）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProject {
+    pub project_id: String,
+    /// 最近一次打开时间（epoch millis）
+    pub opened_at: i64,
+}
+
+/// 最近打开项目记录上限：欢迎页「最近打开」只展示前 10 个，多存一些
+/// 以容忍部分项目被删除后列表仍能填满 10 个。
+pub const RECENT_PROJECTS_CAP: usize = 30;
+
+/// 服务器「最近访问」写盘节流（epoch ms）：SFTP 每次目录操作都会经过 SSH 连接门面，
+/// 同一服务器 60s 内只落盘一次（「最近访问」排序/展示粒度足够，避免频繁原子写 aishell.json）。
+const SERVER_VISIT_WRITE_INTERVAL_MS: i64 = 60_000;
+
+/// 当前 epoch millis（系统时间异常时回退 0，不 panic）
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// sessions: projectId -> Vec<ChatSession>
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1131,6 +1156,16 @@ pub struct AppState {
     /// 旧配置无此字段按 None（默认尺寸居中打开）。
     #[serde(default)]
     pub ai_window_geometry: Option<AiWindowGeometry>,
+    /// 最近打开的项目（MRU，最新在前，上限 [`RECENT_PROJECTS_CAP`]）；欢迎页「最近打开」
+    /// 分类取其中前 10 个仍存在的项目展示，删除项目时级联清理。
+    /// 旧配置无此字段按空列表解析。
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
+    /// 服务器最近一次成功连接时间（serverId → epoch millis），服务器列表「最近访问」排序用；
+    /// 由 ssh.rs 连接门面记录（store 内部按 60s 节流落盘），delete_server 级联清理。
+    /// 旧配置无此字段按空 map 解析。
+    #[serde(default)]
+    pub server_last_visit: HashMap<String, i64>,
 }
 
 /// Xshell 扫描产物：服务器 + 其相对 Sessions 目录（空串 = 根目录未分类）。
@@ -2205,6 +2240,7 @@ impl Store {
         state.sftp_history.retain(|server_id, _| !ids.contains(server_id));
         state.sftp_favorites.retain(|server_id, _| !ids.contains(server_id));
         state.db_connections.retain(|server_id, _| !ids.contains(server_id));
+        state.server_last_visit.retain(|server_id, _| !ids.contains(server_id));
         if unbind_projects {
             for project in &mut state.projects {
                 project.server_ids.retain(|server_id| !ids.contains(server_id));
@@ -2502,6 +2538,8 @@ impl Store {
             for id in &removed {
                 s.sessions.remove(id);
             }
+            // 「最近打开」同步剔除已删项目
+            s.recent_projects.retain(|r| !removed.contains(&r.project_id));
             s.project_folders.retain(|f| !matches(f));
             Ok(n)
         })
@@ -2836,8 +2874,55 @@ impl Store {
         self.with_state(|s| {
             s.projects.retain(|p| p.id != id);
             s.sessions.remove(id);
+            // 「最近打开」同步剔除，避免已删项目残留（前端也会按存在性过滤）
+            s.recent_projects.retain(|r| r.project_id != id);
             Ok(())
         })
+    }
+
+    /// 记录一次项目打开（欢迎页「最近打开」MRU）：置顶 + 去重 + 截断到 [`RECENT_PROJECTS_CAP`]。
+    /// 项目不存在时返回中文错误（前端 fire-and-forget，不影响打开流程）。
+    pub fn touch_project_opened(&self, project_id: &str) -> Result<(), String> {
+        self.with_state(|s| {
+            if !s.projects.iter().any(|p| p.id == project_id) {
+                return Err(format!("项目不存在：{project_id}"));
+            }
+            let opened_at = now_millis();
+            s.recent_projects.retain(|r| r.project_id != project_id);
+            s.recent_projects.insert(
+                0,
+                RecentProject {
+                    project_id: project_id.to_string(),
+                    opened_at,
+                },
+            );
+            s.recent_projects.truncate(RECENT_PROJECTS_CAP);
+            Ok(())
+        })
+    }
+
+    /// 记录服务器最近一次成功连接（epoch millis）：服务器列表「最近访问」排序用。
+    /// 同一服务器 [`SERVER_VISIT_WRITE_INTERVAL_MS`] 内只落盘一次；服务器不存在/写盘失败
+    /// 一律静默——纯排序辅助数据，绝不影响 SSH 主路径。
+    pub fn record_server_visit(&self, server_id: &str) {
+        let now = now_millis();
+        {
+            let Ok(state) = self.state.lock() else { return };
+            if !state.servers.iter().any(|s| s.id == server_id) {
+                return;
+            }
+            if state
+                .server_last_visit
+                .get(server_id)
+                .is_some_and(|ts| now.saturating_sub(*ts) < SERVER_VISIT_WRITE_INTERVAL_MS)
+            {
+                return;
+            }
+        }
+        let _ = self.with_state(|s| {
+            s.server_last_visit.insert(server_id.to_string(), now);
+            Ok(())
+        });
     }
 
     /// path 为 Some → 在该目录下创建 .aishell/；为 None → 用 <workspace_dir>/<name> 并创建（含 .aishell/）。
@@ -3640,6 +3725,15 @@ pub async fn upsert_project(store: State<'_, Arc<Store>>, project: Project) -> R
     store.upsert_project(project)
 }
 
+/// 记录一次项目打开（欢迎页「最近打开」MRU）；项目不存在返回中文错误。
+#[tauri::command]
+pub async fn touch_project_opened(
+    store: State<'_, Arc<Store>>,
+    project_id: String,
+) -> Result<(), String> {
+    store.touch_project_opened(&project_id)
+}
+
 #[tauri::command]
 pub async fn delete_project(store: State<'_, Arc<Store>>, id: String) -> Result<(), String> {
     store.delete_project(&id)
@@ -4051,6 +4145,8 @@ mod tests {
             ssh_tunnels: vec![],
             browser_proxy: BrowserProxyConfig::default(),
             ai_window_geometry: None,
+            recent_projects: Vec::new(),
+            server_last_visit: HashMap::new(),
         }
     }
 
@@ -4077,6 +4173,8 @@ mod tests {
             "\"sftpHistory\"",
             "\"sftpFavorites\"",
             "\"global\"",
+            "\"recentProjects\"",
+            "\"serverLastVisit\"",
             "\"serverRefs\"",
             "\"autoSwitchAiWorkdir\"",
             "\"projectView\"",
@@ -8398,6 +8496,146 @@ mod tests {
             reloaded.settings().terminal_close_command.is_empty(),
             "旧配置无 terminalCloseCommand 字段默认空串"
         );
+    }
+
+    /// 「最近打开」MRU：重复打开置顶去重、超上限截断、删除项目级联清理、持久化可重读，
+    /// 旧配置无 recentProjects 字段按空列表解析。
+    #[test]
+    fn touch_project_opened_keeps_mru_and_prunes_deleted() {
+        let config = temp_config_dir("recent-projects");
+        let store = test_store(config.clone());
+        let project = |id: &str| Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: None,
+            server_ids: Vec::new(),
+            quick_commands: Vec::new(),
+            folder: String::new(),
+            ai_mode: AiMode::default(),
+        };
+        for id in ["p1", "p2", "p3"] {
+            store.upsert_project(project(id)).unwrap();
+        }
+        store.touch_project_opened("p1").unwrap();
+        store.touch_project_opened("p2").unwrap();
+        store.touch_project_opened("p1").unwrap(); // 重复打开：置顶且不重复
+        let recent = store.state.lock().unwrap().recent_projects.clone();
+        assert_eq!(recent.len(), 2, "重复打开应去重");
+        assert_eq!(recent[0].project_id, "p1", "最近打开应置顶");
+        assert_eq!(recent[1].project_id, "p2");
+        assert!(recent[0].opened_at >= recent[1].opened_at);
+        // 不存在的项目：报错且不污染记录
+        assert!(store.touch_project_opened("ghost").is_err());
+        assert_eq!(store.state.lock().unwrap().recent_projects.len(), 2);
+        // 超上限截断（最新在前）
+        for i in 0..(RECENT_PROJECTS_CAP + 5) {
+            let id = format!("p{i}");
+            store.upsert_project(project(&id)).unwrap();
+            store.touch_project_opened(&id).unwrap();
+        }
+        assert_eq!(
+            store.state.lock().unwrap().recent_projects.len(),
+            RECENT_PROJECTS_CAP,
+            "最近打开记录应截断到上限"
+        );
+        // 最近打开的项目删除时级联清理；其余记录持久化可重读
+        let newest = store.state.lock().unwrap().recent_projects[0].project_id.clone();
+        store.delete_project(&newest).unwrap();
+        assert!(
+            store
+                .state
+                .lock()
+                .unwrap()
+                .recent_projects
+                .iter()
+                .all(|r| r.project_id != newest),
+            "删除项目应清理最近打开记录"
+        );
+        let reopened = test_store(config.clone());
+        assert_eq!(
+            reopened.state.lock().unwrap().recent_projects.len(),
+            RECENT_PROJECTS_CAP - 1,
+            "最近打开记录应持久化"
+        );
+        // 旧配置无 recentProjects / serverLastVisit 字段 → 空列表 / 空 map
+        let state_path = config.join(STATE_FILE);
+        let raw = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let root = value.as_object_mut().unwrap();
+        root.remove("recentProjects");
+        root.remove("serverLastVisit");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let legacy = test_store(config);
+        assert!(legacy.state.lock().unwrap().recent_projects.is_empty());
+        assert!(legacy.state.lock().unwrap().server_last_visit.is_empty());
+    }
+
+    /// 服务器「最近访问」：首访落盘、60s 内重复访问不重复写、不存在的服务器静默忽略、
+    /// 删除服务器级联清理。
+    #[test]
+    fn record_server_visit_throttles_and_prunes_on_delete() {
+        let config = temp_config_dir("server-visit");
+        let store = test_store(config.clone());
+        let server = |id: &str| Server {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            auth_type: AuthType::Password,
+            username: "root".to_string(),
+            key_path: String::new(),
+            credential_id: None,
+            locked: false,
+            is_bastion: false,
+            bastion_id: None,
+            tags: Vec::new(),
+        };
+        force_upsert_server(&store, server("s1"));
+        store.record_server_visit("s1");
+        let first = *store
+            .state
+            .lock()
+            .unwrap()
+            .server_last_visit
+            .get("s1")
+            .expect("首次访问应记录");
+        assert!(first > 0, "访问时间应为正数 epoch millis");
+        // 60s 内重复访问：不重复落盘（避免 SFTP 每次目录操作都写 aishell.json）
+        store.record_server_visit("s1");
+        assert_eq!(
+            *store.state.lock().unwrap().server_last_visit.get("s1").unwrap(),
+            first,
+            "节流窗口内重复访问不应重写时间戳"
+        );
+        // 不存在的服务器：静默忽略，不产生记录
+        store.record_server_visit("ghost");
+        assert!(
+            !store
+                .state
+                .lock()
+                .unwrap()
+                .server_last_visit
+                .contains_key("ghost"),
+            "不存在的服务器不应产生最近访问记录"
+        );
+        // 持久化 + 删除服务器级联清理
+        assert!(test_store(config.clone())
+            .state
+            .lock()
+            .unwrap()
+            .server_last_visit
+            .contains_key("s1"));
+        store.delete_server("s1").unwrap();
+        assert!(
+            store.state.lock().unwrap().server_last_visit.is_empty(),
+            "删除服务器应清理最近访问记录"
+        );
+        assert!(test_store(config)
+            .state
+            .lock()
+            .unwrap()
+            .server_last_visit
+            .is_empty());
     }
 
     /// 浏览器历史过滤：URL 与标题均参与、大小写不敏感；空 query 不过滤保持 MRU 序。

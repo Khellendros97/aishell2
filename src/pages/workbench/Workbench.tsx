@@ -15,7 +15,7 @@
  */
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
-import { getState } from '../../api';
+import { getState, touchProjectOpened } from '../../api';
 import { navigate } from '../../router';
 import { toast, promptDialog, showContextMenu, uid, type CtxMenuItems } from '../../ui';
 import type { Project, ServerRef } from '../../types';
@@ -159,6 +159,8 @@ export default function Workbench({ active, targetParam, onReady, onFail }: Work
       }
       const s = useWorkbench.getState();
       s.setProject(project);
+      // 记录打开（欢迎页「最近打开」MRU）：失败不影响进入工作台（如项目刚被删除等边缘态）
+      void touchProjectOpened(project.id).catch(() => { /* 最近打开记录失败静默 */ });
       s.setPanel('explorer'); // 默认面板
       s.setAiVisible(true);   // AI 面板默认开(原型 #ai-panel 常驻布局)
       const openHistory = consumePendingHistoryTab();
