@@ -15,10 +15,17 @@ const OS_IMPORT_MAX_BYTES = 100 * 1024 * 1024;
 
 /**
  * 把 OS 拖入(dt.items)的文件/目录导入到本地目录 destDir(必须已存在)。
+ * prepareDest 可在导入前创建目录;必须经此回调执行,不能由调用方先 await,
+ * 因为 DataTransfer 只在 drop 事件同步处理阶段保证可读,await 后 entries 可能已被清空。
  * 重名自动 name (1).ext(fs_import 行为);>100MB 文件跳过并提示。
  * 返回各顶层条目的最终落地名(被跳过/未识别的不在内)。
  */
-export async function importOsFiles(dt: DataTransfer, destDir: string): Promise<string[]> {
+export async function importOsFiles(
+  dt: DataTransfer,
+  destDir: string,
+  prepareDest?: () => Promise<void>,
+): Promise<string[]> {
+  /* 必须先于任何 await 同步抓取 entry,否则 SFTP 等需先建目录的调用方会丢失拖入数据。 */
   const entries: FileSystemEntry[] = [];
   for (const item of Array.from(dt.items)) {
     if (item.kind !== 'file') continue;
@@ -29,6 +36,7 @@ export async function importOsFiles(dt: DataTransfer, destDir: string): Promise<
     toast('未识别到可导入的文件', 'error');
     return [];
   }
+  await prepareDest?.();
   const landed: string[] = [];
   for (const entry of entries) {
     const finalName = await importEntry(entry, destDir);

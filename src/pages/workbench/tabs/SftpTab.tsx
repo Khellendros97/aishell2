@@ -446,8 +446,8 @@ async function uploadOsFiles(dt: DataTransfer, st: SftpTabState): Promise<void> 
   const uploadDir = projectPath.replace(/\\/g, '/').replace(/\/+$/, '') + '/.aishell/upload';
   let names: string[];
   try {
-    await fsEnsureDir(uploadDir);
-    names = await importOsFiles(dt, uploadDir);
+    // importOsFiles 会先同步抓取拖拽 entry,再执行目录创建;不能在此处先 await fsEnsureDir。
+    names = await importOsFiles(dt, uploadDir, () => fsEnsureDir(uploadDir));
   } catch (err) {
     toast(String(err), 'error');
     return;
