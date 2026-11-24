@@ -133,6 +133,7 @@ fn link_timeout(server: &store::Server) -> Duration {
 
 /// russh 默认候选不含 ECDH，部分堡垒机因此退到慢速 DH-GEX（实测单次超过 20s）。
 /// 保留默认顺序，仅在首个 DH-GEX 前插入 NIST ECDH：Curve25519 仍优先，DH 回退不变。
+/// 老式网络设备（交换机/防火墙旧固件）的 SHA-1/CBC 兼容由 `append_legacy_algorithms` 兜底。
 fn client_config() -> client::Config {
     let mut config = client::Config::default();
     let mut kex = config.preferred.kex.to_vec();
@@ -149,7 +150,37 @@ fn client_config() -> client::Config {
         ],
     );
     config.preferred.kex = kex.into();
+    append_legacy_algorithms(&mut config.preferred);
     config
+}
+
+/// 老式网络设备（万兆交换机一类旧固件）的算法兜底：
+/// 这类设备只提供 SHA-1 系算法 —— KEX 仅 `diffie-hellman-group14-sha1` /
+/// `diffie-hellman-group-exchange-sha1`，对称加密只有 CBC 系，MAC 只有 `hmac-sha1`；
+/// 而 russh 默认清单已把这些不安全算法全部剔除，双方没有交集，握手第一步就报
+/// `No common Kex algorithm`（根本走不到认证，表现为「连接失败」）。
+///
+/// 处理方式：一律**追加到清单末尾**，现代算法仍优先协商，只有对方确实不支持时才回落；
+/// 主机密钥无需处理 —— 默认 key 列表末尾已是 `ssh-rsa`（`Algorithm::Rsa { hash: None }`）。
+/// 安全权衡：group14 本身是 2048-bit MODP，CBC/hmac-sha1 的弱点只在哈希与填充，
+/// 对管理网内的老旧设备是可接受的折中（等价于 OpenSSH 的 `-oKexAlgorithms=+...`）。
+fn append_legacy_algorithms(preferred: &mut russh::Preferred) {
+    preferred.kex.to_mut().extend([
+        // group14-sha1 排在 gex-sha1 前：直接定组、无需 group exchange 往返（GEX 慢且旧设备实现常有问题）。
+        russh::kex::DH_G14_SHA1,
+        russh::kex::DH_GEX_SHA1,
+    ]);
+    preferred.cipher.to_mut().extend([
+        russh::cipher::AES_256_CBC,
+        russh::cipher::AES_192_CBC,
+        russh::cipher::AES_128_CBC,
+        russh::cipher::TRIPLE_DES_CBC,
+    ]);
+    // 非 ETM 在前：hmac-sha1-etm@openssh.com 比 hmac-sha1 新，老固件通常只认后者。
+    preferred
+        .mac
+        .to_mut()
+        .extend([russh::mac::HMAC_SHA1, russh::mac::HMAC_SHA1_ETM]);
 }
 
 /// 转发通道失败的可能原因提示（错误信息追加用；纯函数便于单测）。
@@ -1192,5 +1223,42 @@ mod tests {
         assert!(!err.contains("10.0.0.9"), "不应直连目标主机: {err}");
 
         let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    /// 老式网络设备（只支持 SHA-1 的交换机固件）兼容：老算法必须进入清单，
+    /// 且现代算法仍排在前面（默认优先、仅在对方确实不支持时才回落）。
+    #[test]
+    fn client_config_appends_legacy_algorithms_after_modern_ones() {
+        let config = client_config();
+        let kex = &config.preferred.kex;
+
+        let modern = kex
+            .iter()
+            .position(|n| *n == russh::kex::CURVE25519)
+            .expect("默认清单应含 curve25519");
+        let legacy = kex
+            .iter()
+            .position(|n| *n == russh::kex::DH_G14_SHA1)
+            .expect("应追加 group14-sha1");
+        assert!(modern < legacy, "老算法不应排到现代算法之前");
+
+        // 老交换机只提供这两个 KEX / CBC 加密 / hmac-sha1，缺一项握手仍会失败
+        assert!(kex.contains(&russh::kex::DH_GEX_SHA1));
+        for name in [
+            russh::cipher::AES_256_CBC,
+            russh::cipher::AES_192_CBC,
+            russh::cipher::AES_128_CBC,
+            russh::cipher::TRIPLE_DES_CBC,
+        ] {
+            assert!(config.preferred.cipher.contains(&name), "缺少老式 cipher");
+        }
+        assert!(config.preferred.mac.contains(&russh::mac::HMAC_SHA1));
+
+        // 主机密钥无需追加：默认清单末尾已是 ssh-rsa（老固件常用）
+        assert!(config
+            .preferred
+            .key
+            .iter()
+            .any(|algo| matches!(algo, russh::keys::ssh_key::Algorithm::Rsa { hash: None })));
     }
 }
