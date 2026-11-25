@@ -1225,6 +1225,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(store_dir);
     }
 
+    /// 老交换机（旧固件）的 ECDSA 签名会把 r/s 写成带多余前导 0x00 的 mpint
+    /// （RFC 4251 不允许），上游 ssh-encoding 直接拒绝，握手时报
+    /// 「SshKey: mpint encoding invalid」。vendor/ssh-encoding 放宽了解码，
+    /// 这里锁住行为：多余前导零被剥掉，必需的符号位 0x00 保留。
+    #[test]
+    fn padded_mpint_from_legacy_device_decodes() {
+        use russh::keys::ssh_encoding::{Decode, Mpint};
+
+        // 长度 3，内容 0x00 0x47 0xb4：0x00 后跟 0x47 < 0x80，是多余前导零
+        let mut input: &[u8] = &[0x00, 0x00, 0x00, 0x03, 0x00, 0x47, 0xb4];
+        let v = Mpint::decode(&mut input).expect("老设备的非规范 mpint 应可解码");
+        assert_eq!(v.as_bytes(), &[0x47, 0xb4]);
+
+        // 规范编码：0x00 只是符号位（后跟 0x80），必须原样保留
+        let mut input: &[u8] = &[0x00, 0x00, 0x00, 0x02, 0x00, 0x80];
+        let v = Mpint::decode(&mut input).expect("规范 mpint 应可解码");
+        assert_eq!(v.as_bytes(), &[0x00, 0x80]);
+    }
+
     /// 老式网络设备（只支持 SHA-1 的交换机固件）兼容：老算法必须进入清单，
     /// 且现代算法仍排在前面（默认优先、仅在对方确实不支持时才回落）。
     #[test]

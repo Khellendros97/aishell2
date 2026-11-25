@@ -90,6 +90,11 @@ tauri-winrt-notification = "0.7"
 # 无法下载，以 vendor/httpdate（本仓库自写的最小实现，API 兼容）本地替换。
 [patch.crates-io]
 httpdate = { path = "vendor/httpdate" }
+# 老式网络设备（交换机/防火墙旧固件）的 ECDSA 签名 r/s 会带多余的 0x00 前导字节，
+# 上游 ssh-encoding 0.3 严格按 RFC 4251 拒绝，握手阶段报
+# 「SshKey: `mpint` encoding invalid」。vendor/ssh-encoding 只放宽 mpint 解码
+# （见其 src/mpint.rs 的 AIShell 修改），其余代码与 crates.io 0.3.0 一致。
+ssh-encoding = { path = "vendor/ssh-encoding" }
 
 # 构建速度：dev/test 只生成行号表（panic 回溯仍有 file:line），不生成完整的类型/变量
 # 调试信息——aishell.pdb 从 342MB 降到 148MB，链接与落盘明显变快。
