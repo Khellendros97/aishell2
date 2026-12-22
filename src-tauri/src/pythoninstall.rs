@@ -72,28 +72,27 @@ pub(crate) fn find_python() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
+    // 优先 Homebrew（/opt/homebrew Apple Silicon、/usr/local Intel），其次系统 /usr/bin/python3；
+    // 全部 --version 实测，避免命中未装 Xcode CLT 时的占位 stub 或损坏安装。
     for p in [
-        "/usr/bin/python3",
         "/opt/homebrew/bin/python3",
         "/usr/local/bin/python3",
+        "/usr/bin/python3",
         "/bin/python3",
     ] {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
+        if pb.is_file() && verify_python(&pb) {
             return Some(pb);
         }
     }
-    // PATH 兜底
+    // PATH 兜底：同样实测，过滤失效路径
     let out = std::process::Command::new("which").arg("python3").output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if p.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(p))
-    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let p = text.lines().map(str::trim).find(|l| !l.is_empty()).map(PathBuf::from)?;
+    if verify_python(&p) { Some(p) } else { None }
 }
 
 /// 在 <base>\Python\ 下找 Python3xx 子目录中版本最高的 python.exe（目录名 Python313 > Python39，
