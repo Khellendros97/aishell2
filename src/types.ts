@@ -126,6 +126,12 @@ export type Theme = 'dark' | 'light';
 /** 与 store.rs AuthType serde lowercase 对齐；publickey = SSH 公钥(密钥对)，keyPath 存密钥对目录 */
 export type AuthType = 'password' | 'key' | 'publickey';
 
+/** 环境变量元信息：仅暴露标识和名称，值只由后端存取系统凭据管理器。 */
+export interface EnvVarInfo {
+  id: string;
+  name: string;
+}
+
 /** 系统凭据库条目；密码永不通过前端状态返回，password 认证只展示已保存状态。 */
 export interface Credential {
   id: string;
@@ -200,10 +206,28 @@ export interface AiActionRecord {
   intent: string;
   summary: string;
   status: 'approved' | 'rejected' | 'succeeded' | 'failed';
+  /** 环境变量申请的历史元数据；只含名称和理由，绝不持久化值或 requestId。 */
+  envRequest?: { name: string; reason: string };
   /** run_command 使用的整体超时秒数；旧记录无此字段 */
   timeoutSeconds?: number;
-  /** 动作开始时已生成文本长度(content 内的时序锚点,渲染时把动作卡穿插到该位置);旧记录无此字段回退整组折叠 */
+  /** 动作开始时已生成文本长度(content 内的时序锚点,展开折叠明细时据此排序);旧记录无此字段 */
   textLen?: number;
+  /** 到达序号(同一 textLen 下与工具行按到达先后排序);旧记录无此字段 */
+  seq?: number;
+}
+
+/** 非受控工具活动行记录（read/grep 等轻量工具行，随 assistant 消息持久化用于回合后折叠摘要明细） */
+export interface AiToolLineRecord {
+  /** 工具名（如 read、grep）；旧数据无此字段时从 label 首词推导 */
+  tool?: string;
+  /** 展示标签（形如 "read src/main.ts"，含工具名前缀） */
+  label: string;
+  /** 相邻重复折叠计数（显示为 ×N） */
+  count: number;
+  /** 发生时已生成文本长度（展开明细排序锚点） */
+  textLen?: number;
+  /** 到达序号（同一 textLen 下排序用） */
+  seq?: number;
 }
 
 export interface TermSnapshot {
@@ -415,6 +439,8 @@ export interface ChatMsg {
   imageRefs?: ImageRef[];
   /** AI 动作审计（本轮回复中工具动作的意图/目标/最终状态，不含完整输出）；旧会话为空 */
   actions: AiActionRecord[];
+  /** 非受控工具活动行记录（回合结束后与动作卡一起折叠为工具摘要明细）；旧会话无此字段 */
+  toolLines?: AiToolLineRecord[];
   ts: number;
 }
 

@@ -17,6 +17,7 @@ pub mod smart_approval;
 pub mod staging;
 pub mod pythoninstall;
 pub mod pysdk;
+pub mod env_vars;
 pub mod fsops;
 pub mod sftp;
 pub mod skills;
@@ -302,6 +303,9 @@ pub fn run() {
             tray_available,
             store::is_config_complete,
             store::get_state,
+            env_vars::env_var_list,
+            env_vars::env_var_save,
+            env_vars::env_var_delete,
             store::get_task_project,
             command_history::command_history_record,
             command_history::command_history_complete,
@@ -406,6 +410,8 @@ pub fn run() {
             ai_images::ai_read_image,
             ai::set_ai_mode,
             ai::ai_respond_approval,
+            ai::ai_save_env_request,
+            ai::ai_reject_env_request,
             ai::ai_respond_db_request,
             ai::ai_respond_ask,
             ai::ai_respond_confirm,

@@ -88,6 +88,8 @@ const CONTROLLED_TOOLS = ["write", "edit", "delete_path", "run_command", "sftp_u
 /** 单次 AI SFTP 动作最多传输的根项数；目录内部递归仍由后端统一处理。 */
 const MAX_SFTP_BATCH_ITEMS = 32;
 
+
+
 /** db_query 只读首词（union 表，与 Rust ai_actions::is_db_read_only 语义一致，见 store.rs DbKind::default_read_commands）。
  *  guard 侧无法感知连接类型，故用并集静态分类：命中 → 读（放行）；未命中 → 写（agent 模式人工审批）。
  *  权威白名单校验仍在 Rust（ai_actions::validate_db_command），此处误判最坏只是多一次审批或少一次提示。 */
@@ -398,6 +400,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			case "staging_clear":
 				return { action: "staging_clear", intent: "清理暂存区无变更条目", summary: "staging_clear：接受并清除远端现状与首次快照一致的条目" };
+
 			default:
 				return { action: tool, intent: "执行操作", summary: "" };
 		}
@@ -675,6 +678,9 @@ export default function (pi: ExtensionAPI) {
 				}
 				return undefined;
 			}
+			case "get_aishell_version":
+				// 只读查询：当前 AIShell 应用版本；三档模式可用，无参数、免审批
+				return undefined;
 			case "confirm": {
 				// 通用确认工具（三档模式可用、免审批）：单一是非问题
 				if (!(typeof input.question === "string" && input.question.trim())) {
@@ -1114,6 +1120,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "get_aishell_version",
+		label: "查看 AIShell 版本",
+		description: "查看当前正在运行的 AIShell 应用版本号；用户询问 AIShell 版本时使用，不要猜测或读取项目文件代替。",
+		parameters: Type.Object({}),
+		async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
+			return await rustAction(ctx, toolCallId, { action: "get_aishell_version" });
+		},
+	});
+
+	pi.registerTool({
 		name: "notes_list",
 		label: "列出笔记",
 		description:
@@ -1224,6 +1240,7 @@ export default function (pi: ExtensionAPI) {
 			return await rustAction(ctx, toolCallId, payload);
 		},
 	});
+
 
 	pi.registerTool({
 		name: "py",
@@ -1411,6 +1428,42 @@ export default function (pi: ExtensionAPI) {
 				return okResult("用户拒绝了切换到工作模式的申请，请继续以建议方式提供帮助。");
 			}
 			return okResult("用户已同意切换到工作模式。");
+		},
+	});
+
+	pi.registerTool({
+		name: "request_env_var",
+		label: "申请环境变量",
+		description: "当本地 API 调用缺少环境变量时，向用户申请配置。只提交变量名与用途；用户在 AIShell 中直接填写值，值写入系统 keyring，绝不会返回给模型。",
+		promptSnippet: "申请本地环境变量",
+		promptGuidelines: [
+			"变量名使用大写下划线形式（如 OPENAI_API_KEY）；reason 用一句中文说明用途。",
+			"禁止在参数、结果或正文中索要、生成或复述变量值；用户拒绝后不要反复重试。",
+		],
+		parameters: Type.Object({
+			name: Type.String({ description: "环境变量名，如 OPENAI_API_KEY" }),
+			reason: Type.String({ description: "一句中文申请理由，展示给用户" }),
+		}),
+		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+			const name = String(params.name || "").trim();
+			const reason = String(params.reason || "").trim();
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 128) {
+				return okResult("变量名格式无效：请使用字母或下划线开头，只含字母、数字、下划线，最长 128 字符。");
+			}
+			let raw: string | undefined;
+			try {
+				raw = await ctx.ui.input("AISHELL_ENV_REQUEST:" + toolCallId, JSON.stringify({ name, reason }));
+			} catch {
+				raw = undefined;
+			}
+			if (raw === undefined) return okResult("用户取消了环境变量申请。");
+			try {
+				const result = JSON.parse(raw) as { approved?: boolean; name?: string };
+				if (result.approved && typeof result.name === "string") {
+					return okResult(`环境变量 ${result.name} 已由用户安全保存；新开的本地终端及后续本地命令/Python 子进程可用。变量值对你不可见。`);
+				}
+			} catch { /* 非预期回执按拒绝处理，不把原文交给模型 */ }
+			return okResult("用户未批准环境变量申请，请不要反复重试。");
 		},
 	});
 

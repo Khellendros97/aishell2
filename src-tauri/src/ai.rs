@@ -95,12 +95,14 @@ const SYSTEM_PROMPT_SUGGEST: &str = "你是 AIShell 的内置终端助手。用�
 文件工具边界（硬性，越界调用会被门控拒绝）：
 - read/grep/find/ls：只能读当前项目目录内的文件，项目外一律不可读。
 - write/edit：只能写项目下 .aishell/ 目录内的文件（可用于保存笔记、记忆、计划；父目录不存在会自动创建）。
+- get_aishell_version：查看当前 AIShell 应用版本号；用户询问 AIShell 版本时必须调用，不要读取项目文件或猜测。
 - 没有 bash 工具，不能执行任何命令。
 - request_agent_mode：当你需要执行命令或修改项目源码等 .aishell/ 之外的文件时，调用该工具向用户申请切换到工作(Agent)模式；需用户同意，不同意则继续给出建议。
 - web_search：联网搜索（默认 DeepSeek 搜索，可在设置切换 Brave Search）。涉及最新新闻、文档、报错信息、版本/依赖变化等时效性问题时使用；结果带来源链接，回复中引用关键来源。
 - web_fetch：抓取网页正文（DeepSeek 网页抓取）。需要阅读某条搜索结果的完整内容或用户给出链接时使用，参数 url 必须是 http/https 地址；抓取结果已转为 Markdown，引用时注明来源。
 - ask/confirm：需要用户决策或补充信息时，用 ask 一次性提出一个或多个问题（每问可附 2–4 个候选选项；界面已为每个问题自动附带自由输入框，不要生成「其他/由你来指定」这类占位选项）；单一的是/否确认（如执行前的最终确认）用 confirm。用户提交后回答会作为工具结果返回；不要只在回复正文里罗列问题等用户打字回复。
 - 用户要求修改项目源码等 .aishell/ 之外的文件时：不要调用 write/edit（会被拒），改为给出命令或补丁文本让用户自行处理。
+- 调用本地 API 缺少环境变量时用 request_env_var 提交变量名和用途，由用户填写值；不要索要、猜测或复述密钥。
 输出协议（必须严格遵守）：
 1. 建议用户在终端执行的命令：每条命令单独放在一个 ```command 围栏代码块中，块内只有命令本身，不加解释。
 2. 给用户直接复用的文本（说明、模板等）：放在 ```text 围栏代码块中。
@@ -112,10 +114,12 @@ const SYSTEM_PROMPT_AGENT: &str = "你是 AIShell 的内置终端助手。用户
 你有执行权限（Agent 模式每次操作需用户批准；YOLO 全自动模式自动执行，影响范围无法完整确定的命令也照常执行，但递归删除目录、格式化磁盘、裸设备写入、关机重启等极高风险操作会转给用户确认——确认被拒时不要重试同一操作，向用户说明后改换方案）：
 - run_command：在本地 shell（项目根目录）或远程服务器执行命令；调用时必须提供 intent（一句中文说明命令意图，会展示给用户审批）。默认 10 秒超时，可用 timeoutSeconds（1–3600 秒）覆盖；预计超过 10 秒的命令应主动设置合理超时。
 - list_servers：查询当前项目绑定的可操作服务器（serverId、地址、锁定状态）；远程操作前先调用它确认 serverId，不要凭空编造服务器 ID。
+- get_aishell_version：查看当前 AIShell 应用版本号；用户询问 AIShell 版本时必须调用，不要读取项目文件或猜测。
 - sftp_upload/sftp_download：向项目绑定的服务器上传/下载文件（本地路径必须在项目目录内）。每个工具既支持单项字段，也支持 `items` 数组一次串行处理最多 32 项；批量结果会逐项汇总，部分失败时必须如实说明，不得声称全部成功。
 - 远程文件读写：read/grep/find/ls/write/edit/delete_path 都支持可选 serverId 参数（先用 list_servers 确认 serverId；不传则操作本地项目目录）。远程文件的内容查看/修改**优先用这些工具**，不要用 run_command 的 cat/sed/echo/tee 等命令读写远程文件内容——基础工具的远程写入/删除会自动进入会话暂存（自动备份原始快照，可 diff/还原）；run_command 用于服务管理、进程、包管理等非文件内容操作。远程路径可用绝对路径（/ 开头）或相对服务器登录目录的相对路径；不支持盘符形态。
 - db_query：受管数据库查询（mysql/postgres/clickhouse/redis）。参数 serverId + connectionId + command（SQL 或单条 redis 命令）；凭据由系统代管，你**看不到也拿不到密码**。只允许执行该连接配置白名单内的命令（默认只读：SELECT/SHOW/DESC/EXPLAIN、redis 的 GET/KEYS/SCAN 等）；白名单外的命令会被拒绝。用户在白名单中加入的写命令（如 UPDATE/DELETE）需用户人工审批。
 - request_db_connection：当任务需要查询数据库、但 list_servers 显示目标服务器没有可用的数据库连接时，调用该工具申请添加连接。把已知的连接信息填进参数（serverId 取自 list_servers；名称、类型、主机、端口、用户名、默认库），主机相对该服务器（数据库在服务器本机填 127.0.0.1）；申请理由（reason）用一句中文说明用途。用户会在审批对话框里补密码并勾选查询权限，批准后工具结果会直接返回 connectionId，用它继续 db_query；被拒绝时不要反复重试，向用户说明需要哪些信息或请其在「服务器设置-数据库连接」中手动配置。
+- request_env_var：本地 API 缺少环境变量时申请配置，只提交变量名和一句中文用途；用户直接填写值，你永远不会看到变量值。已配置的名称见「本地环境变量」，被拒绝时不要反复重试。
 - py：在本机执行 Python 脚本（code 内联脚本 / path 项目内 .py 文件，二选一；args 传命令行参数；默认 60 秒超时，可用 timeoutSeconds 覆盖）。脚本内可 `import aishell` 使用内置 SDK 调用服务器能力——servers.list() 服务器清单、ssh.exec() 远程命令、sftp.* 远程文件操作、db.connections()/db.query() 数据库管道；用法详见 python-script 技能（用 read 读取该技能的 SKILL.md）。适合批量/程序化操作（遍历多台服务器执行同一命令、批量传输、结果加工）；单次简单操作仍优先用对应的专用工具。SDK 调用受同样的服务器锁与数据库白名单约束，凭据由系统代管、脚本拿不到密码。
 - 远程动作受服务器 AI 操作锁约束：锁定服务器会返回「已锁定，AI 无权执行远程操作」错误。
 - 远程文件暂存（staging_list / staging_diff / staging_restore / staging_add / staging_clear）：自动备份开启时，AI 修改远程文件（基础工具 write/edit/delete_path 带 serverId、run_command 写入、sftp_upload 覆盖）前系统已自动保存原始快照。你可以查看当前会话暂存列表、查看某条目的 diff（仅返回 unified diff 差异块及每块前后 3 行上下文）、按用户要求把远程文件还原到首次修改前的内容。**应用更新补丁前应先用 staging_add 主动暂存目标文件/目录**（目录递归暂存全部文件，作为可还原的备份）。staging_clear 只清理「远端现状与首次快照完全一致」的条目（备份已冗余）；仍有变更的条目自动保留。**不能接受（清除）仍有变更的暂存条目**——接受由用户在「文件暂存区」面板操作，调用接受类工具会被拒绝。还原遇到外部修改冲突（远程文件已被用户改动）时如实报告冲突，不得声称已还原。
@@ -160,7 +164,7 @@ const SEARCH_EXT: &str = include_str!("pi_ext/aishell-search.ts");
 /// 默认工具白名单；settings.search.enabled 时追加 web_search（DeepSeek 模型再加 web_fetch）。
 /// 浏览器四件套只读（打开/读取/console/截图），suggest 模式同样可用（不进 AI_ONLY_TOOLS）。
 /// ask/confirm 为通用交互工具（execute 内自带前端问答/确认卡片，交互即授权），三档模式可用。
-const BASE_TOOLS: &str = "read,grep,find,ls,write,edit,browser_open,browser_read,browser_console,browser_screenshot,ask,confirm,notes_list,timeline_search,dashboard_view";
+const BASE_TOOLS: &str = "read,grep,find,ls,write,edit,browser_open,browser_read,browser_console,browser_screenshot,ask,confirm,notes_list,timeline_search,dashboard_view,request_env_var,get_aishell_version";
 
 /// 需要动作卡 / 审批的受控工具。
 /// 注意：ai.rs 侧（动作卡渲染）与 aishell-guard.ts 侧（逐调用审批）不再完全一致——
@@ -222,6 +226,7 @@ fn payload_fingerprint(p: &serde_json::Value) -> String {
             get("serverId"),
             p.get("timeoutSeconds").map(|v| v.to_string()).unwrap_or_default()
         )
+
     } else if p.get("localPath").is_some() && p.get("remoteDir").is_some() {
         // sftp_upload 单项：服务器/本地源/远端目录/覆盖开关
         format!(
@@ -298,6 +303,11 @@ fn next_rpc_request_id(prefix: &str) -> String {
     format!("{prefix}:{}:{}", crate::trace::now_ms(), RPC_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst))
 }
 
+#[derive(Clone)]
+struct EnvRequestPending {
+    name: String,
+}
+
 /// 单个 key 的 pi 进程。
 pub struct AiProc {
     child: Child,
@@ -315,6 +325,10 @@ pub struct AiProc {
     queue_op: Arc<tokio::sync::Mutex<()>>,
     /// 待处理审批：extension_ui_request id -> toolCallId（ai_respond_approval 校验用）。
     approvals: Arc<Mutex<HashMap<String, String>>>,
+    /// 环境变量申请只保存非敏感元数据；值由 Tauri 命令直接写入 keyring。
+    env_requests: Arc<Mutex<HashMap<String, EnvRequestPending>>>,
+    /// 系统提示词中的变量名快照；设置变化后下一条消息重建 sidecar。
+    env_var_names: Vec<String>,
     /// 启动时技能快照指纹（origin|name|enabled|scope|正文 稳定序列化）；ai_chat 发现
     /// 该项目指纹变化时 kill/wait/摘除后按同一 session 文件重生，下一条消息即生效。
     skill_fingerprint: String,
@@ -652,8 +666,15 @@ impl AiManager {
         // 技能装载（失败阻止 spawn，含损坏路径的中文错误；正文不拼入系统提示，由 pi 按需 read）
         let loaded = self.load_skills(project_id)?;
         // 本地终端环境说明注入提示词：让模型用对 shell 语法（Windows 是 Git Bash，不是 cmd/PowerShell）
+        let env_var_names = self.store.env_var_list().map(|items| items.into_iter().map(|item| item.name).collect::<Vec<_>>()).unwrap_or_default();
+        let env_var_prompt = if env_var_names.is_empty() {
+            "\n## 本地环境变量\n当前未配置。缺少时调用 request_env_var，由用户补值；不要索要或猜测变量值。\n".to_string()
+        } else {
+            format!("\n## 本地环境变量\n可用变量名：{}。值不可见，不要尝试读取或输出；缺少其他变量时调用 request_env_var。\n", env_var_names.join(", "))
+        };
         let system_prompt = format!(
-            "{}\n{}{}",
+            "{}\n{}{}{}",
+            env_var_prompt,
             local_env_note(),
             match mode {
                 AiMode::Suggest => SYSTEM_PROMPT_SUGGEST,
@@ -835,6 +856,7 @@ impl AiManager {
         let busy = Arc::new(AtomicBool::new(false));
         let killed = Arc::new(AtomicBool::new(false));
         let approvals: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let env_requests: Arc<Mutex<HashMap<String, EnvRequestPending>>> = Arc::new(Mutex::new(HashMap::new()));
         let staged: StagedQueue = Arc::new(Mutex::new(Vec::new()));
         let delivered_staged = Arc::new(Mutex::new(HashSet::new()));
         let rpc_waiters: RpcWaiters = Arc::new(Mutex::new(HashMap::new()));
@@ -848,6 +870,7 @@ impl AiManager {
         let procs2 = self.procs.clone();
         let stdin2 = Arc::clone(&stdin);
         let approvals2 = Arc::clone(&approvals);
+        let env_requests2 = Arc::clone(&env_requests);
         let actions = Arc::clone(&self.actions);
         let project_id2 = project_id.to_string();
         let session_id2 = session_id.to_string();
@@ -1403,6 +1426,7 @@ impl AiManager {
                             &app2,
                             &stdin2,
                             &approvals2,
+                            &env_requests2,
                             &actions,
                             &store2,
                             &project_id2,
@@ -1476,6 +1500,8 @@ impl AiManager {
                     busy,
                     killed,
                     approvals,
+                    env_requests,
+                    env_var_names,
                     staged,
                     delivered_staged,
                     rpc_waiters,
@@ -1626,6 +1652,7 @@ fn handle_extension_ui_request(
     app2: &AppHandle,
     stdin2: &Arc<Mutex<ChildStdin>>,
     approvals2: &Arc<Mutex<HashMap<String, String>>>,
+    env_requests: &Arc<Mutex<HashMap<String, EnvRequestPending>>>,
     actions: &Arc<AiActions>,
     store2: &Arc<Store>,
     project_id: &str,
@@ -1785,6 +1812,14 @@ fn handle_extension_ui_request(
                 "summary": reason,
             }),
         );
+    } else if method == "input" && title.starts_with("AISHELL_ENV_REQUEST:") {
+        let tool_call_id = title["AISHELL_ENV_REQUEST:".len()..].to_string();
+        let info: serde_json::Value = ev.get("placeholder").and_then(serde_json::Value::as_str).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!({}));
+        let name = info.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let reason = info.get("reason").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let already_exists = store2.env_var_list().map(|items| items.iter().any(|item| item.name.eq_ignore_ascii_case(&name))).unwrap_or(false);
+        if let Ok(mut map) = env_requests.lock() { map.insert(id.clone(), EnvRequestPending { name: name.clone() }); }
+        emit_ai_event(app2, event, json!({"type":"envRequest","requestId":id,"toolCallId":tool_call_id,"name":name,"reason":reason,"alreadyExists":already_exists}));
     } else if method == "input" && title.starts_with("AISHELL_DB_REQUEST:") {
         // AI 申请数据库连接（agent/yolo 的 request_db_connection 工具）：
         // 经 approval 事件（带 connection 字段）转发前端审批对话框；前端把用户填写的
@@ -1832,6 +1867,7 @@ fn handle_extension_ui_request(
                 "connection": connection,
             }),
         );
+
     } else if method == "confirm" && title.starts_with("AISHELL_APPROVAL:") {
         // 审批：默认登记待处理项并转发前端；智能审批模式下先由 LLM 判定，
         // 非危险直接放行（extension_ui_response confirmed:true，不登记），
@@ -2186,6 +2222,11 @@ fn format_timeline_entries(entries: &[crate::timeline::TimelineEntry]) -> String
     out
 }
 
+fn aishell_version_result() -> serde_json::Value {
+    let version = env!("CARGO_PKG_VERSION");
+    json!({"ok": true, "text": format!("AIShell 当前版本：{version}"), "version": version})
+}
+
 /// 执行扩展内部动作请求，返回回写扩展的结果 JSON（{ok:true,text}|{ok:false,error}）。
 /// 会话级暂存动作（staging_*）与 run_command/sftp_upload 的自动备份都以 key 推导的
 /// session_id 为准（guard 不暴露任意 project/session 参数）。
@@ -2219,6 +2260,7 @@ async fn run_internal_action(
         "list_servers" => actions
             .list_servers(project_id)
             .map(|text| json!({"ok": true, "text": text})),
+        "get_aishell_version" => Ok(aishell_version_result()),
         "notes_list" => Ok(match (store.notes_root(), crate::notes::notes_listing(store)) {
             (Ok(root), Ok(l)) => json!({"ok": true, "text": format_notes_listing(&root, &l)}),
             (Err(e), _) | (_, Err(e)) => json!({"ok": false, "error": e}),
@@ -2689,6 +2731,10 @@ fn cancel_approvals(proc: &mut AiProc) {
         .drain()
         .map(|(id, _)| id)
         .collect();
+    let env_ids: Vec<String> = proc.env_requests.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(id, _)| id).collect();
+    for id in env_ids {
+        write_stdin_json(&proc.stdin, &json!({"type":"extension_ui_response","id":id,"cancelled":true}));
+    }
     for id in ids {
         write_stdin_json(
             &proc.stdin,
@@ -2828,9 +2874,10 @@ pub async fn ai_chat(
         // 技能快照指纹：UI/AI 修改、启停、增删技能后下一条消息即生效；工作区域切换不影响指纹。
         // 锁外计算（文件 I/O），锁内仅比较。
         let fingerprint = mgr.load_skills(&project_id)?.fingerprint;
+        let current_env_names = mgr.store.env_var_list().map(|items| items.into_iter().map(|item| item.name).collect::<Vec<_>>()).unwrap_or_default();
         let needs_restart = match procs.get(&key) {
             None => true,
-            Some(p) => p.skill_fingerprint != fingerprint,
+            Some(p) => p.skill_fingerprint != fingerprint || p.env_var_names != current_env_names,
         };
         if needs_restart {
             // 沿用 kill_keys 的取消审批 + kill/wait + 摘除流程；随后释放锁，按同一 session 文件 spawn
@@ -3479,6 +3526,56 @@ pub async fn ai_respond_approval(
 /// 但按 input 子协议回写 value（JSON 串 `{approved, connectionId?}`，guard 解析后
 /// 作为工具结果返回给模型；approved=false 时工具返回「用户拒绝了该申请」文案）。
 #[tauri::command]
+pub async fn ai_save_env_request(
+    mgr: State<'_, Arc<AiManager>>,
+    store: State<'_, Arc<Store>>,
+    key: String,
+    request_id: String,
+    value: String,
+) -> Result<(), String> {
+    let (requests, stdin) = {
+        let procs = mgr.procs.lock().map_err(|e| e.to_string())?;
+        let proc = procs.get(&key).ok_or_else(|| "AI 会话已结束".to_string())?;
+        (proc.env_requests.clone(), proc.stdin.clone())
+    };
+    let pending = requests.lock().map_err(|e| e.to_string())?.remove(&request_id).ok_or_else(|| "环境变量申请不存在或已处理".to_string())?;
+    let name = pending.name.clone();
+    let outcome = (|| -> Result<(), String> {
+        let existing_id = store.env_var_list()?.into_iter().find(|item| item.name.eq_ignore_ascii_case(&name)).map(|item| item.id);
+        store.save_env_var(existing_id, name.clone(), Some(value))?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        requests.lock().map_err(|e| e.to_string())?.insert(request_id.clone(), pending);
+        return Err(error);
+    }
+    write_env_response(&stdin, &request_id, true, &name)
+}
+
+#[tauri::command]
+pub async fn ai_reject_env_request(
+    mgr: State<'_, Arc<AiManager>>,
+    key: String,
+    request_id: String,
+) -> Result<(), String> {
+    let (requests, stdin) = {
+        let procs = mgr.procs.lock().map_err(|e| e.to_string())?;
+        let proc = procs.get(&key).ok_or_else(|| "AI 会话已结束".to_string())?;
+        (proc.env_requests.clone(), proc.stdin.clone())
+    };
+    let pending = requests.lock().map_err(|e| e.to_string())?.remove(&request_id).ok_or_else(|| "环境变量申请不存在或已处理".to_string())?;
+    write_env_response(&stdin, &request_id, false, &pending.name)
+}
+
+fn write_env_response(stdin: &Arc<Mutex<ChildStdin>>, request_id: &str, approved: bool, name: &str) -> Result<(), String> {
+    let value = serde_json::to_string(&json!({"approved":approved,"name":name})).map_err(|e| e.to_string())?;
+    let mut writer = stdin.lock().map_err(|e| e.to_string())?;
+    let mut buf = serde_json::to_vec(&json!({"type":"extension_ui_response","id":request_id,"value":value})).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+    writer.write_all(&buf).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn ai_respond_db_request(
     mgr: State<'_, Arc<AiManager>>,
     key: String,
@@ -3883,6 +3980,32 @@ mod tests {
         assert!(text.contains("目录: b组/子/"), "嵌套目录应列出: {text}");
         assert!(text.contains("- b组/x.md"), "笔记应列出: {text}");
         assert!(text.contains("- 顶层.md"), "笔记应列出: {text}");
+    }
+
+    #[test]
+    fn aishell_version_tool_returns_package_version_without_approval() {
+        let result = aishell_version_result();
+        assert_eq!(result["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            result["text"].as_str(),
+            Some(format!("AIShell 当前版本：{}", env!("CARGO_PKG_VERSION")).as_str())
+        );
+        assert!(GUARD_EXT.contains("name: \"get_aishell_version\""), "guard 应注册版本工具");
+        assert!(GUARD_EXT.contains("action: \"get_aishell_version\""), "版本工具应走动作桥");
+        assert!(BASE_TOOLS.contains("get_aishell_version"), "三档模式都应提供版本工具");
+        assert!(SYSTEM_PROMPT_SUGGEST.contains("get_aishell_version"));
+        assert!(SYSTEM_PROMPT_AGENT.contains("get_aishell_version"));
+        let ai_only_line = GUARD_EXT
+            .lines()
+            .find(|l| l.contains("const AI_ONLY_TOOLS"))
+            .unwrap_or_default();
+        assert!(!ai_only_line.contains("get_aishell_version"), "版本工具不应仅限 agent/yolo");
+        let controlled_line = GUARD_EXT
+            .lines()
+            .find(|l| l.contains("const CONTROLLED_TOOLS"))
+            .unwrap_or_default();
+        assert!(!controlled_line.contains("get_aishell_version"), "只读版本工具不应逐次审批");
+        assert!(!CONTROLLED_TOOLS.contains(&"get_aishell_version"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
-  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
+  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, EnvVarInfo, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
 } from './types';
 
 export function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -39,6 +39,13 @@ export const upsertServer = (server: Server, password: string | null, credential
 export const upsertCredential = (credential: Credential, password: string | null) =>
   call<Credential>('upsert_credential', { credential, password });
 export const deleteCredential = (id: string) => call<void>('delete_credential', { id });
+
+/* ---------------- 环境变量 ----------------
+   列表只含变量名；value 为 null 时保持已保存原值，非空时经 IPC 写入系统凭据管理器。 */
+export const envVarList = () => call<EnvVarInfo[]>('env_var_list');
+export const envVarSave = (id: string | null, name: string, value: string | null) =>
+  call<EnvVarInfo>('env_var_save', { id, name, value });
+export const envVarDelete = (id: string) => call<void>('env_var_delete', { id });
 /** 清除凭据库中未被任何服务器引用的凭据及其 keyring 密钥，返回清除数量。 */
 export const clearUnreferencedCredentials = () => call<number>('clear_unreferenced_credentials');
 export const deleteServer = (id: string) => call<void>('delete_server', { id });
@@ -280,6 +287,7 @@ export const onTunnelsChanged = (cb: () => void): Promise<UnlistenFn> =>
  *  - approval：Agent 模式逐调用审批请求（对应 pi extension_ui_request/confirm）；
  *  - actionStart/actionEnd：受控工具（write/edit/delete_path/run_command/sftp_upload/sftp_download）
  *    执行生命周期（来自 tool_execution_start/end，toolCallId 关联审批卡）；
+ *  - envRequest：申请环境变量（载荷只有名称与理由；值由用户在前端输入，后端保存 keyring 后直回 pi）；
  *  - settled：回合以 error 收尾（pi 不补发 done）时的收尾信号，前端据此把已流出的正文定稿落盘。 */
 type AiEventBody =
   | { type: 'delta'; text: string }
@@ -308,6 +316,7 @@ type AiEventBody =
       connection?: { serverId: string; name: string; kind: DbKind; host: string; port?: number; user?: string; database?: string } }
   /** ask 工具（通用问答）：AI 一次提出多个问题，前端渲染问答卡片（每问候选选项 + 自由输入框），
    *  用户提交后经 aiRespondAsk 回执拼装好的问答文本 */
+  | { type: 'envRequest'; requestId: string; toolCallId: string; name: string; reason: string }
   | { type: 'ask'; requestId: string; toolCallId: string; questions: Array<{ question: string; options?: string[]; multi?: boolean }> }
   /** confirm 工具（通用是非确认）：单一问题 + 确认/取消，经 aiRespondConfirm 回执布尔 */
   | { type: 'confirm'; requestId: string; toolCallId: string; question: string }
@@ -381,6 +390,13 @@ export const aiRespondApproval = (key: string, requestId: string, confirmed: boo
  *  已保存连接的 id（工具结果直接携带，AI 据此 db_query）；false 为拒绝。校验语义同 aiRespondApproval。 */
 export const aiRespondDbRequest = (key: string, requestId: string, response: { approved: boolean; connectionId?: string }) =>
   call<void>('ai_respond_db_request', { key, requestId, response: JSON.stringify(response) });
+/** 保存 AI 申请的环境变量（只写 keyring，成功后由后端直回 pi）。
+ *  前端不得追加确认、工具结果或任何含值响应；失败可重试，重复/过期校验语义同 aiRespondApproval。 */
+export const aiSaveEnvRequest = (key: string, requestId: string, value: string): Promise<void> =>
+  call<void>('ai_save_env_request', { key, requestId, value });
+/** 拒绝环境变量申请（工具结果无密钥值）；校验语义同 aiRespondApproval。 */
+export const aiRejectEnvRequest = (key: string, requestId: string): Promise<void> =>
+  call<void>('ai_reject_env_request', { key, requestId });
 /** 回复 ask 工具提问：response 为拼装好的「问/答」文本（取消传空串）。校验语义同 aiRespondApproval。 */
 export const aiRespondAsk = (key: string, requestId: string, response: string) =>
   call<void>('ai_respond_ask', { key, requestId, response });

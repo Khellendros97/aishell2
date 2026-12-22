@@ -53,6 +53,8 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 - **内置浏览器多页面**:browser.rs 按 viewId 持有多个子 webview(标签栏每页一个,右侧页面栏默认折叠),browser_* 命令/事件全带 viewId;AI 四件套目标视图 = 可视页面 → 最近浏览页面 → 专用 "ai" 页面(`ai_target`)。地址栏历史(`browserHistory`,record_browser_history MRU 上限 200,无定期清除)与收藏夹(`browserFavorites`,整列表覆盖写 `browser_set_favorites`,交互照 SFTP 收藏:地址栏星标 + 下拉)都存 AppState 顶层;下拉浮层打开期间必须隐藏子 webview 让位。
 - **内置技能播种**:skills.rs `seed_builtin_skill_files` 带 `.builtin-sha256` 侧车——磁盘文件与侧车一致(用户没改过)时推送内置内容更新,用户改过则保留;新增内置技能还要 bump store.rs `SEED_GENERATION`(否则老工作区不补种新技能)。
 
+- **本地环境变量**:`AppState.env_vars` 只存 `{id,name}`,值只走 keyring(account:`env:<id>`);设置页与 AI 系统提示只暴露名称。`request_env_var` 的 schema 不得出现 value,用户值只经独立密码弹窗与 `ai_save_env_request` 写入 Store,回执/会话/trace 仅含名称与批准状态。只在新本地 PTY、AI 本地命令和 Python 子进程创建时注入,不注入 pi/cloud 内部进程,也不向运行中终端写 export;系统管理的 PATH/PYTHONPATH 变量后写覆盖同名用户值。测试继续只用 MemorySecrets。
+
 ## 代码风格
 
 - 注释、commit message、UI 文案:中文。

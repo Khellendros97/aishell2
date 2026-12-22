@@ -370,36 +370,47 @@ impl SdkCtx {
     }
 }
 
-/// 内置 SDK 包目录（resources/pysdk，含 aishell/ 包）：安装布局 → 扁平布局（兼容）→
-/// dev 源目录。安装版 bundle.resources 解到 resource_dir/resources/ 子目录
-/// （Windows 即 exe 旁 resources/；macOS 为 Contents/Resources/resources/）。
+/// 内置 SDK 包目录（resources/pysdk，含 aishell/ 包）：env AISHELL_PYSDK_DIR 覆盖 →
+/// Windows 安装布局（exe 旁 resources/pysdk）→ 扁平布局 → macOS 安装布局
+/// （Contents/Resources/resources/pysdk 与 Contents/Resources/pysdk）→ dev 源目录。
 /// 找不到时返回 None——脚本 import aishell 会报 ModuleNotFoundError，py 结果如实呈现。
 pub(crate) fn pysdk_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // Windows 安装布局：resource_dir = exe 目录
-            candidates.push(dir.join("resources").join("pysdk"));
-            candidates.push(dir.join("pysdk"));
-            // macOS 安装布局：Contents/MacOS/exe → Contents/Resources/resources/pysdk
-            if let Some(contents) = dir.parent() {
-                candidates.push(
-                    contents
-                        .join("Resources")
-                        .join("resources")
-                        .join("pysdk"),
-                );
-            }
+    if let Ok(p) = std::env::var("AISHELL_PYSDK_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            candidates.push(PathBuf::from(p));
         }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(pysdk_candidates_for_exe(&exe));
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
             .join("pysdk"),
     );
-    candidates
-        .into_iter()
-        .find(|p| p.join("aishell").join("__init__.py").is_file())
+    candidates.into_iter().find(|p| has_sdk_package(p))
+}
+
+fn has_sdk_package(dir: &std::path::Path) -> bool {
+    dir.join("aishell").join("__init__.py").is_file()
+}
+
+/// 由可执行文件位置推导安装态 SDK 候选目录（纯路径计算，便于跨平台单测）：
+/// Windows exe 在根目录；macOS exe 在 <App>.app/Contents/MacOS/ 下，bundled resources
+/// 落在 Contents/Resources/resources/（另兼容 Contents/Resources/ 扁平布局）。
+fn pysdk_candidates_for_exe(exe: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = exe.parent() {
+        out.push(dir.join("resources").join("pysdk"));
+        out.push(dir.join("pysdk"));
+        if let Some(contents) = dir.parent() {
+            out.push(contents.join("Resources").join("resources").join("pysdk"));
+            out.push(contents.join("Resources").join("pysdk"));
+        }
+    }
+    out
 }
 
 /// 一次性 token：sha256(纳秒时间戳‖pid‖进程内计数器) 十六进制前 32 字符
@@ -588,5 +599,28 @@ mod tests {
         assert!(res.is_err(), "stop 后通道仍可连接");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pysdk_candidates_cover_macos_app_layout() {
+        let exe = std::path::PathBuf::from("/Applications/AIShell.app/Contents/MacOS/aishell");
+        let candidates = pysdk_candidates_for_exe(&exe);
+        let nested = std::path::PathBuf::from("/Applications/AIShell.app/Contents/Resources/resources/pysdk");
+        let flat = std::path::PathBuf::from("/Applications/AIShell.app/Contents/Resources/pysdk");
+        assert!(candidates.contains(&nested));
+        assert!(candidates.contains(&flat));
+    }
+
+    #[test]
+    fn find_pysdk_picks_candidate_with_aishell_package() {
+        let root = std::env::temp_dir().join(format!("aishell-pysdk-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("missing");
+        let mac_nested = root.join("AIShell.app/Contents/Resources/resources/pysdk");
+        std::fs::create_dir_all(mac_nested.join("aishell")).unwrap();
+        std::fs::write(mac_nested.join("aishell/__init__.py"), "").unwrap();
+        let found = vec![missing, mac_nested.clone()].into_iter().find(|p| has_sdk_package(p));
+        assert_eq!(found, Some(mac_nested));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -82,13 +82,23 @@ fn diag_tx() -> Option<&'static std::sync::mpsc::Sender<String>> {
                     .map(|h| format!("{h}/Library/Application Support/com.aishell.app/logs"))
                     .unwrap_or_else(|_| "logs".to_string());
                 let _ = std::fs::create_dir_all(&dir);
-                std::path::Path::new(&dir).join("term-diag.log").to_string_lossy().into_owned()
+                std::path::Path::new(&dir)
+                    .join("term-diag.log")
+                    .to_string_lossy()
+                    .into_owned()
             }
         };
-        if std::fs::metadata(&path).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
+        if std::fs::metadata(&path)
+            .map(|m| m.len() > 2 * 1024 * 1024)
+            .unwrap_or(false)
+        {
             let _ = std::fs::remove_file(&path);
         }
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             use std::io::BufWriter;
@@ -152,7 +162,12 @@ fn emit_debug_throttled(app: &AppHandle, line: &str) {
         return;
     }
     st.1 += 1;
-    let _ = app.emit("debug:log", DebugLogPayload { line: line.to_string() });
+    let _ = app.emit(
+        "debug:log",
+        DebugLogPayload {
+            line: line.to_string(),
+        },
+    );
 }
 
 /// 导出 Debug 面板日志到用户选定路径（前端 save 对话框拿路径后调此命令写盘）。
@@ -200,7 +215,12 @@ impl TermHandle {
             TermBackend::Local { master, .. } => master
                 .lock()
                 .map_err(|e| e.to_string())?
-                .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
                 .map_err(|e| format!("PTY 尺寸调整失败: {e}")),
             TermBackend::Ssh { write_half } => write_half
                 .window_change(cols as u32, rows as u32, 0, 0)
@@ -433,16 +453,33 @@ impl TermManager {
     }
 
     /// 本地分支：portable-pty 起本地 shell（--login -i），cwd 缺省用用户 home。
-    fn create_local(self: &Arc<Self>, app: AppHandle, id: String, cwd: Option<String>) -> Result<(), String> {
+    fn create_local(
+        self: &Arc<Self>,
+        app: AppHandle,
+        id: String,
+        cwd: Option<String>,
+    ) -> Result<(), String> {
         let shell = find_shell().ok_or_else(shell_missing_msg)?;
 
         let pty_system = native_pty_system();
         let pair = pty_system
-            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| format!("PTY 创建失败: {e}"))?;
 
         let mut cmd = CommandBuilder::new(shell);
         cmd.args(["--login", "-i"]);
+        // 用户环境变量只注入新进程；值在后端从 keyring 读取，不经前端或终端输入流。
+        for (name, value) in app
+            .state::<Arc<crate::store::Store>>()
+            .env_vars_for_process()?
+        {
+            cmd.env(name, value);
+        }
         // GUI 启动环境缺 locale/TERM 兜底：C locale 下 zsh 会把中文路径渲染成八进制转义
         #[cfg(not(windows))]
         {
@@ -465,7 +502,9 @@ impl TermManager {
         let killer = child.clone_killer();
         let reader = pair.master.try_clone_reader().ok();
         let writer = Arc::new(Mutex::new(
-            pair.master.take_writer().map_err(|e| format!("获取 PTY 写入端失败: {e}"))?,
+            pair.master
+                .take_writer()
+                .map_err(|e| format!("获取 PTY 写入端失败: {e}"))?,
         ));
         let master = Arc::new(Mutex::new(pair.master));
         let child = Arc::new(Mutex::new(child));
@@ -563,9 +602,7 @@ impl TermManager {
         // 迷你终端等场景要求登录后直接落到指定目录：shell 就绪前写入 PTY 缓冲即可
         if let Some(dir) = cwd.as_deref().filter(|d| !d.trim().is_empty()) {
             let quoted = format!("'{}'", dir.replace('\'', "'\\''"));
-            let _ = write_half
-                .data_bytes(format!("cd {quoted}\r"))
-                .await;
+            let _ = write_half.data_bytes(format!("cd {quoted}\r")).await;
         }
 
         let handle = Arc::new(TermHandle {
@@ -608,7 +645,9 @@ impl TermManager {
                         mgr.tee_record(&id2, &batch);
                         let r = app.emit(
                             &format!("term:data:{id2}"),
-                            TermDataPayload { data: std::mem::take(&mut batch) },
+                            TermDataPayload {
+                                data: std::mem::take(&mut batch),
+                            },
                         );
                         if let Err(e) = r {
                             diag(&format!("emit-err id={id2} err={e}"));
@@ -682,7 +721,9 @@ impl TermManager {
 
     fn handle(&self, id: &str) -> Result<Arc<TermHandle>, String> {
         let map = self.map.lock().map_err(|e| e.to_string())?;
-        map.get(id).cloned().ok_or_else(|| format!("终端不存在: {id}"))
+        map.get(id)
+            .cloned()
+            .ok_or_else(|| format!("终端不存在: {id}"))
     }
 
     pub async fn input(&self, id: &str, data: &str) -> Result<(), String> {
@@ -771,7 +812,10 @@ impl TermManager {
         if records.contains_key(id) {
             return Err("该终端正在录制中".to_string());
         }
-        records.insert(id.to_string(), Recorder::create(PathBuf::from(path), header)?);
+        records.insert(
+            id.to_string(),
+            Recorder::create(PathBuf::from(path), header)?,
+        );
         Ok(())
     }
 
@@ -818,7 +862,11 @@ pub(crate) fn bundled_resource_dir(rel: &str) -> Option<PathBuf> {
             candidates.push(dir.join(rel));
         }
     }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join(rel));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(rel),
+    );
     candidates.into_iter().find(|p| p.is_dir())
 }
 
@@ -828,14 +876,21 @@ pub(crate) fn bundled_resource_dir(rel: &str) -> Option<PathBuf> {
 /// （排除 System32 的 WSL bash）。pub(crate)：ai_actions 本地命令复用。
 #[cfg(windows)]
 pub(crate) fn find_shell() -> Option<String> {
-    if let Some(p) = std::env::var("AISHELL_GIT_BASH").ok().map(|s| s.trim().to_string()) {
+    if let Some(p) = std::env::var("AISHELL_GIT_BASH")
+        .ok()
+        .map(|s| s.trim().to_string())
+    {
         if !p.is_empty() && PathBuf::from(&p).is_file() {
             return Some(p);
         }
     }
     for var in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
         if let Ok(pf) = std::env::var(var) {
-            let p = format!(r"{}\Git\bin\bash.exe", pf.trim_end_matches(|c: char| ['\\', '/'].contains(&c)));            if PathBuf::from(&p).is_file() {
+            let p = format!(
+                r"{}\Git\bin\bash.exe",
+                pf.trim_end_matches(|c: char| ['\\', '/'].contains(&c))
+            );
+            if PathBuf::from(&p).is_file() {
                 return Some(p);
             }
         }
@@ -1084,13 +1139,19 @@ mod tests {
             Recorder::create(path2.clone(), "===== 录制开始 =====").unwrap(),
         );
         mgr.finalize_all_recordings();
-        assert!(mgr.records.lock().unwrap().is_empty(), "退出收尾应清空录制表");
+        assert!(
+            mgr.records.lock().unwrap().is_empty(),
+            "退出收尾应清空录制表"
+        );
         let mut content2 = String::new();
         std::fs::File::open(&path2)
             .expect("录制文件应存在")
             .read_to_string(&mut content2)
             .expect("读录制文件");
-        assert_eq!(content2, "===== 录制开始 =====\n\n===== 录制结束（程序退出） =====\n");
+        assert_eq!(
+            content2,
+            "===== 录制开始 =====\n\n===== 录制结束（程序退出） =====\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1099,7 +1160,10 @@ mod tests {
     fn recorder_create_duplicate_is_error() {
         let dir = tmp_dir("duplicate");
         let path = dir.join("dup.log");
-        assert!(Recorder::create(path.clone(), "h1").is_ok(), "首次创建应成功");
+        assert!(
+            Recorder::create(path.clone(), "h1").is_ok(),
+            "首次创建应成功"
+        );
         let err = Recorder::create(path.clone(), "h2").expect_err("重复 create 应报错");
         assert!(!err.is_empty(), "错误文案不应为空");
         // 原文件内容不受第二次 create 影响
@@ -1117,8 +1181,11 @@ mod tests {
     fn term_export_creates_parent_and_overwrites() {
         let dir = tmp_dir("export");
         let path = dir.join("nested/deep/输出-20260910-120000.log");
-        let saved = super::term_export(path.to_string_lossy().into_owned(), "line1\nline2\n".to_string())
-            .expect("父目录缺失时应自动创建并写盘");
+        let saved = super::term_export(
+            path.to_string_lossy().into_owned(),
+            "line1\nline2\n".to_string(),
+        )
+        .expect("父目录缺失时应自动创建并写盘");
         assert_eq!(saved, path.to_string_lossy(), "应返回最终写入路径");
         let mut content = String::new();
         std::fs::File::open(&path)
@@ -1154,7 +1221,8 @@ mod tests {
         assert_eq!(String::from_utf8(p1).unwrap(), "$ ls ");
         assert_eq!(String::from_utf8(p2).unwrap(), "green normal\r\n");
         // 括号粘贴模式 + OSC 标题(BEL 与 ST 两种收尾) + 字符集选择 + 单字符转义
-        let p3 = s.strip("\u{1b}[?2004h\u{1b}]0;标题\u{7}\u{1b}]8;;https://x\u{1b}\\\u{1b}(0\u{1b}ctext");
+        let p3 = s
+            .strip("\u{1b}[?2004h\u{1b}]0;标题\u{7}\u{1b}]8;;https://x\u{1b}\\\u{1b}(0\u{1b}ctext");
         assert_eq!(String::from_utf8(p3).unwrap(), "text");
         // OSC 跨分片
         let p4 = s.strip("\u{1b}]0;win");
@@ -1214,7 +1282,10 @@ mod tests {
         assert_eq!(close_command_payload(""), None);
         assert_eq!(close_command_payload("   \t\r\n "), None);
         assert_eq!(close_command_payload("exit"), Some("exit\r".to_string()));
-        assert_eq!(close_command_payload("  exit  "), Some("exit\r".to_string()));
+        assert_eq!(
+            close_command_payload("  exit  "),
+            Some("exit\r".to_string())
+        );
         assert_eq!(
             close_command_payload("cd /tmp\nexit\n"),
             Some("cd /tmp\rexit\r".to_string())

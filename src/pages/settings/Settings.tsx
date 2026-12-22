@@ -1,6 +1,6 @@
 /**
  * 系统设置页 —— React 版，逐行对照 legacy/pages/settings.ts（.proto/settings.js + settings.html 的系统设置部分）。
- * 数据源为 Tauri 后端：get_state / save_settings / set_theme / set_mcp_port / mcp_status（见 src/api.ts）；
+ * 数据源为 Tauri 后端：get_state / save_settings / set_theme / set_mcp_port / mcp_status 及环境变量清单与增删改（见 src/api.ts）；
  * 密码与 apiKey 表单留空提交 null（后端保持原值），显示位不打回明文；
  * 浏览按钮走 @tauri-apps/plugin-dialog（openDialog）；hint 外链经 @tauri-apps/plugin-opener 外部浏览器打开。
  * DOM id/class 与旧版一致，settings.css 直接复用；顶栏由 App.tsx 提供，本组件不渲染 Topbar。
@@ -15,6 +15,8 @@ import type { ChangeEvent, MouseEvent } from 'react';
 import type { AppState, LlmConfig, SearchProvider, Settings as AppSettings, Theme } from '../../types';
 import { CredentialsPanel } from './CredentialsPanel';
 import { BrowserPanel } from './BrowserPanel';
+import { EnvVarPanel } from './EnvVarPanel';
+import './EnvVarPanel.css';
 import { getMcpStatus, getState, openDialog, saveSettings, setMcpPort, setTheme } from '../../api';
 import { toast } from '../../ui';
 import { Icon } from '../../shared/Icon';
@@ -78,11 +80,12 @@ interface McpStatusLine {
 }
 
 /** 左侧导航分类：MCP 是 AIShell 作为服务端供外部工具接入，归功能特性；快捷键页只读。 */
-type SettingsPage = 'features' | 'appearance' | 'shortcuts' | 'api' | 'credentials' | 'browser';
+type SettingsPage = 'features' | 'appearance' | 'shortcuts' | 'api' | 'credentials' | 'env' | 'browser';
 
 const SETTINGS_NAV: { id: SettingsPage; label: string; icon: IconName }[] = [
   { id: 'features', label: '功能特性', icon: 'zap' },
   { id: 'credentials', label: '凭据库', icon: 'key' },
+  { id: 'env', label: '环境变量设置', icon: 'terminal' },
   { id: 'appearance', label: '外观', icon: 'monitor' },
   { id: 'shortcuts', label: '快捷键', icon: 'key' },
   { id: 'api', label: 'API 接口', icon: 'plug' },
@@ -373,6 +376,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
           {page === 'credentials' && (
             <CredentialsPanel initialState={appState} onChanged={(next) => { dbRef.current = next; setAppState(next); }} />
           )}
+          {page === 'env' && <EnvVarPanel />}
           {page === 'browser' && (
             <BrowserPanel initialState={appState} onChanged={(next) => { dbRef.current = next; setAppState(next); }} />
           )}

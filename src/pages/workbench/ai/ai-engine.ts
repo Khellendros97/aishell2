@@ -12,6 +12,9 @@
  * （只读展示 AI 填写的连接信息）→ 点【审批】打开审批对话框（./AiDbApproval，用户只填密码 +
  * 勾查询权限）→ 通过先 saveDbConnection 落库再 aiRespondDbRequest 回执 connectionId；
  * 关闭对话框不回执，卡片可重开。
+ * 环境变量申请（envRequest）：申请卡只存名称/理由；密码弹窗提交 aiSaveEnvRequest，
+ * Rust 保存 keyring 成功后直回 pi；拒绝调用 aiRejectEnvRequest，关闭弹窗不回执。
+ * 前端不存值、不追加含值回执；值不入卡片/历史/快照/浏览器存储。
  * 输入区引用 tag 内嵌于输入框（contenteditable）：终端快照 @term:<id>、文件引用 @文件名_起_止、
  * 服务器/本地终端引用 @remote:服务器名称 / @local、文件/目录路径引用 @file:文件名 / @path:目录名、
  * 浏览器元素引用 @browser:#id 或标签名、浏览器页面引用 @page:页面标题（多页面模型）、
@@ -54,6 +57,7 @@
  * 与后端的接口点（src/api.ts）：sessions_get / session_upsert / ai_chat / ai_steer /
  *   ai_cancel_steer / ai_staged_list / ai_abort /
  *   ai_kill_project / ai_set_thinking / ai_respond_approval / ai_respond_db_request /
+ *   ai_save_env_request / ai_reject_env_request /
  *   ai_debug_info / set_ai_mode / get_state / save_settings / save_db_connection /
  *   ai_generate_session_title（首条消息异步标题）/ staging_list /
  *   ai_attach_images（图片附件物化）/ ai_read_image（缩略图/预览回读），事件 on_ai_event（ai:event:<key>）。
@@ -72,10 +76,10 @@
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import MarkdownIt from 'markdown-it';
-import type { AiActionRecord, AiMode, AppState, AttachImageItem, BrowserPageRef, BrowserRef, ChatMsg, ChatSession, FileRef, ImageRef, LlmConfig, NoteRef, PathRef, PcapRef, Project, Server, ServerRef, SkillRef, TermSnapshot } from '../../../types';
+import type { AiActionRecord, AiMode, AiToolLineRecord, AppState, AttachImageItem, BrowserPageRef, BrowserRef, ChatMsg, ChatSession, FileRef, ImageRef, LlmConfig, NoteRef, PathRef, PcapRef, Project, Server, ServerRef, SkillRef, TermSnapshot } from '../../../types';
 import { icon, type IconName } from '../../../icons';
 import {
-  aiAbort, aiAttachImages, aiCancelSteer, aiChat, aiDebugInfo, aiForwardRef, aiGenerateSessionTitle, aiLiveReply, aiLiveRequest, aiReadImage, aiRepairSession, aiRespondApproval, aiRespondAsk, aiRespondConfirm, aiRespondDbRequest, aiSetThinking, aiStagedList, aiSteer, aiWindowClose, aiWindowOpen, getState, onAiEvent, onAiForwardRef, onAiLiveReply, onAiLiveRequest, onAiSessionTitle, onAiWindowChanged, saveDbConnection, saveSettings,
+  aiAbort, aiAttachImages, aiCancelSteer, aiChat, aiDebugInfo, aiForwardRef, aiGenerateSessionTitle, aiLiveReply, aiLiveRequest, aiReadImage, aiRejectEnvRequest, aiRepairSession, aiSaveEnvRequest, aiRespondApproval, aiRespondAsk, aiRespondConfirm, aiRespondDbRequest, aiSetThinking, aiStagedList, aiSteer, aiWindowClose, aiWindowOpen, getState, onAiEvent, onAiForwardRef, onAiLiveReply, onAiLiveRequest, onAiSessionTitle, onAiWindowChanged, saveDbConnection, saveSettings,
   sessionArchive, sessionNote, sessionUpsert, sessionsGet, setAiMode, stagingAccept, stagingList, traceStatus,
   type AiEvent,
   type AiLiveTurnEntry,
@@ -89,11 +93,13 @@ import { hideProgress } from '../statusbar-progress';
 import { clipBody, notifyAi } from '../../../shared/notify';
 import { confirmDialog, copyText, showContextMenu, toast, uid } from '../../../ui';
 import { openAiDbApprovalModal, type DbRequestDetail } from './AiDbApproval';
+import { openAiEnvRequestModal } from './AiEnvRequest';
 import { openArchiveModal } from './ArchiveModal';
 import { openNote } from '../tabs/NoteTab';
 import { DB_DEFAULT_PORTS, DB_KIND_LABEL } from '../db';
 import { reconcileSessionSnapshot } from './session-sync';
 import { filterReplayable, fromWirePending, maxPendingSeq, toWirePending } from './live-turn';
+import { buildToolDetailItems, collectToolSummary, formatToolSummaryText } from './tool-summary';
 
 /* ---------- 面板样式（原型 workbench-ai.js 注入的样式 + 错误气泡红边） ---------- */
 const STYLE = `
@@ -184,23 +190,30 @@ const STYLE = `
 .ai-action-card.succeeded { border-left: 3px solid var(--green); }
 .ai-action-card.failed { border-left: 3px solid var(--red); }
 .ai-action-card.rejected { border-left: 3px solid var(--yellow); opacity: 0.75; }
-/* 回合结束后的一串工具调用：整组折叠，点击组头展开/收起 */
-.ai-action-group { margin: 6px 0; }
+/* 回合结束后的工具摘要：小字一行默认收起（调用了 N 个工具…），点击展开全部工具明细 */
+.ai-action-group { margin: 0 0 6px; }
 .ai-action-group-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  background: var(--bg-3); border: 1px solid var(--border); border-radius: 8px;
-  padding: 7px 10px; font-size: 11.5px; cursor: pointer; user-select: none;
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  padding: 3px 6px 3px 4px; font-size: 11px; color: var(--text-2);
+  cursor: pointer; user-select: none; transition: background 0.12s, border-color 0.12s;
 }
-.ai-action-group-title { font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
-.ai-action-group-title svg { flex: none; }
-.ai-action-group-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.ai-action-group-head:hover { background: var(--bg-3); border-color: var(--border); }
+.ai-action-group-title { font-weight: 400; display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.ai-action-group-title svg { flex: none; width: 12px; height: 12px; opacity: 0.8; }
+.ai-action-group-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 11px; }
 .ai-action-group-bad { color: var(--red); }
 .ai-action-group-warn { color: var(--yellow); }
-.ai-action-group-body { display: flex; flex-direction: column; }
+.ai-action-group-body {
+  display: flex; flex-direction: column; gap: 4px;
+  margin: 2px 0 8px 7px; padding: 2px 0 2px 9px; border-left: 2px solid var(--border);
+}
 .ai-action-group.collapsed .ai-action-group-body { display: none; }
+.ai-action-group-body .ai-action-card { margin: 2px 0; }
+.ai-action-group-body .ai-tool-line { margin-bottom: 0; }
 .ai-action-group-toggle {
-  display: inline-flex; align-items: center;
-  color: var(--text-2); vertical-align: -2px;
+  display: inline-flex; align-items: center; flex: none;
+  color: var(--text-2);
 }
 .ai-action-group-toggle svg { width: 12px; height: 12px; }
 .ai-action-card .ai-action-detail { display: flex; flex-direction: column; gap: 5px; }
@@ -544,6 +557,8 @@ export interface ActionCard {
   requestId?: string;
   /** 数据库连接申请（request_db_connection）：AI 填写的连接信息，卡片只读展示、审批对话框复用 */
   dbRequest?: DbRequestDetail;
+  /** 环境变量申请：仅含名称/理由，待填值永不进入卡片、历史或快照。 */
+  envRequest?: { name: string; reason: string };
   /** ask 工具问答卡：问题列表（每问可有候选选项；界面自动为每问附自由输入框；multi=true 时选项为多选勾选框） */
   askRequest?: { questions: Array<{ question: string; options?: string[]; multi?: boolean }> };
   /** ask 提交后的逐问回答（picked = 点选的选项，free = 自由输入，pickedList = 多选勾选的全部选项）：卡片终态渲染时还原选中态/自定义回答 */
@@ -563,8 +578,10 @@ export interface ActionCard {
   seq?: number;
 }
 
-/** 非受控工具活动行（瞬时展示，不落盘）：textLen 为发生时已生成文本长度，渲染时按时序穿插 */
+/** 非受控工具活动行（生成中穿插展示，回合结束后随消息持久化为折叠摘要明细） */
 interface ToolLine {
+  /** 工具名（如 read/grep）；旧快照或线上兼容数据可能缺省，统计时从 label 首词兜底 */
+  tool?: string;
   label: string;
   /** 相邻同行折叠计数（显示为 ×N） */
   count: number;
@@ -600,6 +617,7 @@ const ACTION_NAMES: Record<string, string> = {
   staging_add: '主动暂存文件',
   staging_clear: '清理无变更暂存',
   request_db_connection: '申请数据库连接',
+  request_env_var: '申请环境变量',
   py: '执行 Python 脚本',
   dashboard_reload: '重载仪表盘',
   dashboard_view: '查看仪表盘',
@@ -607,6 +625,16 @@ const ACTION_NAMES: Record<string, string> = {
   confirm: '请求确认',
 };
 
+/** 仅记待处理请求标识/代号，不存值；旧请求失败不碰新卡片，重连取消旧代号。 */
+const envRequestGen = new Map<string, { toolCallId: string; requestId: string; gen: symbol; busy?: 'save' | 'reject' }>();
+const envRequestGens = new WeakMap<ActionCard, symbol>();
+
+/** 清理已终止申请的 requestId，并作废相关弹窗操作。 */
+function envRequestFinish(key: string, card: ActionCard): void {
+  card.requestId = undefined;
+  envRequestGens.delete(card);
+  if (envRequestGen.get(key)?.toolCallId === card.toolCallId) envRequestGen.delete(key);
+}
 const ACTION_STATUS: Record<ActionCard['status'], string> = {
   approving: '等待批准',
   approved: '已批准',
@@ -708,7 +736,8 @@ function cloneChatSession(s: ChatSession): ChatSession {
       skillRefs: m.skillRefs.map((ref) => ({ ...ref, scope: [...ref.scope] })),
       noteRefs: (m.noteRefs ?? []).map((ref) => ({ ...ref })),
       imageRefs: (m.imageRefs ?? []).map((ref) => ({ ...ref })),
-      actions: m.actions.map((action) => ({ ...action })),
+      actions: m.actions.map((action) => ({ ...action, envRequest: undefined })),
+      toolLines: (m.toolLines ?? []).map((t) => ({ ...t })),
       ts: m.ts,
     })),
   };
@@ -1526,6 +1555,7 @@ function applyLiveTurns(pid: string, turns: Record<string, AiLiveTurnEntry>): vo
     if (!liveHydrating.has(sid)) continue;
     const pending = fromWirePending(entry.pending);
     if (!pending) continue;
+    resetEnvRequests(`${pid}:${sid}`);
     ctx.pendingBy.set(sid, pending);
     // 接管快照后把到达序号推到快照之后，新工具行/动作卡才会排在宿主旧条目之后
     toolSeq = Math.max(toolSeq, maxPendingSeq(pending));
@@ -2043,8 +2073,8 @@ function handleEventBody(sid: string, ev: AiEvent): void {
     p.text += ev.text;
     pendingBy.set(sid, p);
   } else if (ev.type === 'tool') {
-    /* 工具活动行：瞬时展示，不进历史；锚定到发生时已生成文本位置（时序穿插），
-       相邻重复行折叠为 ×N（锚点保留首次发生位置） */
+    /* 工具活动行：生成中瞬时穿插展示，回合结束后随消息落入折叠工具摘要明细；
+       锚定到发生时已生成文本位置（textLen），相邻重复行折叠为 ×N（锚点保留首次发生位置） */
     const p = pendingBy.get(sid) ?? null;
     if (!p) return;
     const label = ev.label ? `${ev.tool} ${ev.label}` : ev.tool;
@@ -2052,7 +2082,7 @@ function handleEventBody(sid: string, ev: AiEvent): void {
     if (last && last.label === label) {
       last.count += 1;
     } else {
-      p.tools.push({ label, count: 1, textLen: p.text.length, seq: ++toolSeq });
+      p.tools.push({ tool: ev.tool, label, count: 1, textLen: p.text.length, seq: ++toolSeq });
     }
     pendingBy.set(sid, p);
   } else if (ev.type === 'actionStart') {
@@ -2069,6 +2099,7 @@ function handleEventBody(sid: string, ev: AiEvent): void {
       intent: existing?.intent ?? argsIntent(ev.tool, ev.args),
       summary: existing?.summary ?? argsIntent(ev.tool, ev.args),
       command: typeof ev.args.command === 'string' ? ev.args.command : existing?.command,
+      envRequest: existing?.envRequest,
       timeoutSeconds: typeof timeoutArg === 'number' && Number.isInteger(timeoutArg)
         ? timeoutArg
         : existing?.timeoutSeconds ?? 10,
@@ -2106,6 +2137,9 @@ function handleEventBody(sid: string, ev: AiEvent): void {
         seq: existing?.seq ?? ++toolSeq,
       });
       pendingBy.set(sid, p);
+    } else if (pendingBy.get(sid)?.actions.get(ev.toolCallId)?.envRequest) {
+      // 环境变量申请走专用通道；旧审批事件不得将其改写或带出旧 requestId。
+      return;
     } else if (ev.smart) {
       /* 智能审批自动放行：后端已判定非危险并直接回 confirmed，卡片进入「已智能放行」态 */
       const cur = pendingBy.get(sid) ?? null;
@@ -2151,7 +2185,35 @@ function handleEventBody(sid: string, ev: AiEvent): void {
       });
       pendingBy.set(sid, p);
     }
+  } else if (ev.type === 'envRequest') {
+    // 仅建申请卡；值为空，名称/理由来自事件。所有值和回执只能走密码弹窗与后端命令。
+    const cur = pendingBy.get(sid) ?? null;
+    const p = cur;
+    if (!p) return;
+    const existing = p.actions.get(ev.toolCallId);
+    if (existing?.status === 'succeeded' || existing?.status === 'rejected') return;
+    const requestKey = `${eventContext!.project.id}:${sid}`;
+    const requestId = existing?.requestId !== undefined ? existing.requestId : ev.requestId;
+    if (existing?.requestId !== undefined && (requestId !== ev.requestId || existing.status !== 'approving')) return;
+  if (existing?.envRequest && pendingBy.get(sid)?.actions.get(ev.toolCallId) !== existing) return;
+    if (envRequestGen.get(requestKey)?.requestId === ev.requestId) envRequestGen.delete(requestKey);
+    if (existing?.envRequest && existing.envRequest.name === ev.name && existing.envRequest.reason === ev.reason && existing.requestId === requestId) return;
+  if (existing?.envRequest && existing.requestId === undefined) envRequestFinish(requestKey, existing);
+    p.actions.set(ev.toolCallId, {
+      toolCallId: ev.toolCallId,
+      tool: 'request_env_var',
+      intent: ev.reason,
+      summary: ev.reason,
+      envRequest: { name: ev.name, reason: ev.reason },
+      requestId,
+      status: 'approving',
+      textLen: existing?.textLen ?? p.text.length,
+      seq: existing?.seq ?? ++toolSeq,
+    });
+    pendingBy.set(sid, p);
   } else if (ev.type === 'ask') {
+    const env = pendingBy.get(sid)?.actions.get(ev.toolCallId);
+    if (env?.envRequest) envRequestFinish(`${eventContext!.project.id}:${sid}`, env);
     /* ask 工具（通用问答）：插入问答卡片（每问候选选项 + 自由输入框），
        提交/取消经 aiRespondAsk 回执（submitAsk/cancelAsk）；卡片终态由前端本地标记 */
     notifyOwnerOnly('AI 助手有问题等待回答', clipBody(ev.questions[0]?.question ?? ''));
@@ -2198,7 +2260,8 @@ function handleEventBody(sid: string, ev: AiEvent): void {
     const existing = p.actions.get(ev.toolCallId);
     if (existing) {
       existing.status = ev.isError ? 'failed' : 'succeeded';
-      existing.result = ev.result ? ev.result.slice(0, 2000) : undefined;
+      existing.result = ev.isError ? (existing.envRequest ? '工具调用失败' : ev.result ? ev.result.slice(0, 2000) : undefined) : '已保存到系统凭据库';
+      if (existing.envRequest) envRequestFinish(`${project?.id ?? ''}:${sid}`, existing);
     }
     pendingBy.set(sid, p);
     /* 远程写入与暂存工具完成 → 广播刷新暂存面板、diff 标签和输入区计数。
@@ -2287,11 +2350,23 @@ function collectActions(p: Pending): AiActionRecord[] {
           : 'approved',
     timeoutSeconds: a.timeoutSeconds,
     textLen: a.textLen,
+    seq: a.seq,
   }));
 }
 
-/** 追加一条助手历史消息（done 定稿与错误/中止定稿共用同一形态） */
-function pushAssistantMessage(s: ChatSession, text: string, actions: AiActionRecord[]): void {
+/** 把非受控工具活动行整理为持久化记录（随折叠工具摘要明细展示） */
+function collectToolLines(p: Pending): AiToolLineRecord[] {
+  return p.tools.map((t) => ({ tool: t.tool, label: t.label, count: t.count, textLen: t.textLen, seq: t.seq }));
+}
+
+/** 追加一条助手历史消息（done 定稿与错误/中止定稿共用同一形态）；
+ *  工具动作与非受控工具行一并持久化，历史渲染时统一折叠为小字摘要 */
+function pushAssistantMessage(
+  s: ChatSession,
+  text: string,
+  actions: AiActionRecord[],
+  toolLines: AiToolLineRecord[] = [],
+): void {
   s.messages.push({
     role: 'assistant',
     content: text,
@@ -2303,6 +2378,7 @@ function pushAssistantMessage(s: ChatSession, text: string, actions: AiActionRec
     skillRefs: [],
     noteRefs: [],
     actions,
+    toolLines: toolLines.map((t) => ({ ...t })),
     ts: Date.now(),
   });
 }
@@ -2318,7 +2394,7 @@ function finalize(sid: string): void {
   }
   const hasText = !!p.text.trim();
   const text = hasText ? p.text : '（AI 未返回内容，请重试或检查模型配置）';
-  pushAssistantMessage(s, text, collectActions(p));
+  pushAssistantMessage(s, text, collectActions(p), collectToolLines(p));
   persistSession(s);
   /* 任务完成系统通知（开关与窗口焦点过滤在 shared/notify.ts）；错误/中止与空回复占位不发 */
   if (hasText) notifyOwnerOnly('AI 任务完成', clipBody(`${s.title}：${text}`));
@@ -2333,11 +2409,11 @@ function finalize(sid: string): void {
 function finalizeInterrupted(sid: string): void {
   const s = sessions.get(sid);
   const p = pendingBy.get(sid) ?? null;
-  if (!s || !p || p.phase !== 'error' || !p.text.trim()) {
+  if (!s || !p || p.phase !== 'error' || (!p.text.trim() && p.actions.size === 0 && p.tools.length === 0)) {
     if (s) persistSession(s);
     return;
   }
-  pushAssistantMessage(s, p.text, collectActions(p));
+  pushAssistantMessage(s, p.text, collectActions(p), collectToolLines(p));
   pendingBy.set(sid, { phase: 'error', text: '', error: p.error, tools: [], actions: new Map() });
   persistSession(s);
   if (sid === activeSessionId) renderSessionBar();
@@ -2347,6 +2423,7 @@ function finalizeInterrupted(sid: string): void {
 function leaveSession(sid: string, ctx: ProjectContext | null = viewContext): void {
   if (!ctx) return;
   const p = ctx.pendingBy.get(sid) ?? null;
+  resetEnvRequests(`${ctx.project.id}:${sid}`, ctx);
   ctx.pendingBy.set(sid, null);
   ctx.stoppedSessions.add(sid);
   const cancelled = ctx.stagedCancelRequested.get(sid) ?? new Set<string>();
@@ -2357,10 +2434,10 @@ function leaveSession(sid: string, ctx: ProjectContext | null = viewContext): vo
   if (viewContext === ctx && ctx.activeSessionId === sid) renderStagedCards();
   /* 不限定 stream 相：错误相里同样存在已流出的正文（停止键/模式切换打断时），
      丢掉它正是「最后一段输出被吞」的来源 */
-  if (p && p.text.trim()) {
+  if (p && (p.text.trim() || p.actions.size > 0 || p.tools.length > 0)) {
     const s = ctx.sessions.get(sid);
     if (s) {
-      pushAssistantMessage(s, p.text, collectActions(p));
+      pushAssistantMessage(s, p.text, collectActions(p), collectToolLines(p));
       void persistSession(s, ctx);
     }
   }
@@ -2830,7 +2907,7 @@ function renderPendingBubble(): void {
   bubble.className = 'ai-bubble';
   const textEl = document.createElement('div');
   textEl.className = 'ai-text';
-  appendStreamBody(textEl, p);
+  appendStreamBody(textEl, p, activeSessionId);
   bubble.appendChild(textEl);
   wrap.appendChild(bubble);
   replacePending(wrap);
@@ -2848,10 +2925,10 @@ interface StreamItem {
  *  工具行）按 textLen 升序、同锚点按 seq 穿插文本段，无锚点条目排文本末尾；全部条目
  *  无锚点时整组前置（与原 renderPending 一致，typing 相位尚无文本时即此形态）。
  *  文本段经 appendSegNodes 复用缓存节点，卡片经 reuseCard 复用 DOM（append 移动）。 */
-function appendStreamBody(container: HTMLElement, p: Pending): void {
+function appendStreamBody(container: HTMLElement, p: Pending, sid: string): void {
   const items: StreamItem[] = [
     ...p.tools.map((t) => ({ el: toolLineEl(t), textLen: t.textLen, seq: t.seq })),
-    ...[...p.actions.values()].map((c) => ({ el: reuseCard(c), textLen: c.textLen, seq: c.seq })),
+    ...[...p.actions.values()].map((c) => ({ el: reuseCard(c, sid), textLen: c.textLen, seq: c.seq })),
   ];
   const anchored = items.some((i) => i.textLen != null);
   if (!anchored) {
@@ -2882,12 +2959,18 @@ function toolLineEl(t: ToolLine): HTMLElement {
 
 /** 动作卡 DOM 复用：delta 帧渲染间卡状态不变，直接移动已有节点（低频事件重建
  *  气泡时 cardEls 已清空，此处按需重建） */
-function reuseCard(a: ActionCard): HTMLElement {
+function reuseCard(a: ActionCard, sid: string): HTMLElement {
   let el = cardEls.get(a.toolCallId);
   if (!el) {
     const t = document.createElement('template');
     t.innerHTML = renderActionCard(a);
     el = t.content.firstElementChild as HTMLElement;
+    // 流式卡由真实 DOM 组成，创建时直绑按钮，避免 click 路径没有进入 chat 委托。
+    el.querySelector<HTMLButtonElement>('[data-act-env-request]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openEnvRequest(sid, a.toolCallId);
+    });
     cardEls.set(a.toolCallId, el);
   }
   return el;
@@ -2949,8 +3032,9 @@ function htmlToNodes(html: string): HTMLElement[] {
 }
 
 /** 动作卡渲染：Agent 审批态带批准/拒绝按钮；执行中/终态/历史只读无按钮。
- *  历史一串动作卡的折叠由 renderActionGroup 整组负责，单卡不再单独折叠。 */
+ *  历史动作与工具行的折叠由 renderToolGroup 整组负责，单卡不再单独折叠。 */
 function renderActionCard(a: ActionCard): string {
+  if (a.envRequest) return renderEnvRequestCard(a);
   if (a.dbRequest) return renderDbRequestCard(a);
   if (a.askRequest) return renderAskCard(a);
   if (a.confirmRequest) return renderConfirmCard(a);
@@ -3001,6 +3085,31 @@ function renderActionCard(a: ActionCard): string {
       ${smartHtml}
       ${buttons}
       ${resultHtml}
+    </div>
+  </div>`;
+}
+
+/** 环境变量申请卡：只展示名称/理由与生命周期状态，不包含值与输入框。 */
+function renderEnvRequestCard(a: ActionCard): string {
+  const req = a.envRequest;
+  if (!req) return '';
+  const waiting = a.status === 'approving';
+  const saved = a.status === 'succeeded' || (a.result === '已保存到系统凭据库' && a.status !== 'failed');
+  const statusText = waiting ? '等待填写' : saved ? '已保存' : ACTION_STATUS[a.status] ?? a.status;
+  const cls = saved || a.status === 'rejected' || a.status === 'failed' ? a.status : '';
+  const controls = waiting && a.requestId
+    ? `<button class="btn small primary" type="button" data-act-env-request="${escapeHtml(a.toolCallId)}">填写</button>`
+    : '';
+  return `<div class="ai-action-card env-request ${cls}">
+    <div class="ai-action-head">
+      <span class="ai-action-name">${icon('key')} 申请环境变量</span>
+      <span class="ai-action-status">${escapeHtml(statusText)}</span>
+    </div>
+    <div class="ai-action-detail">
+      <div class="ai-action-intent">变量名：<b class="mono">${escapeHtml(req.name)}</b></div>
+      <div class="ai-action-intent">申请理由：${escapeHtml(req.reason || '未提供理由')}</div>
+      ${controls ? `<div class="ai-action-actions">${controls}</div>` : ''}
+      ${saved ? '<div class="ai-action-result">已保存到系统凭据库</div>' : ''}
     </div>
   </div>`;
 }
@@ -3116,30 +3225,45 @@ function renderConfirmCard(a: ActionCard): string {
   </div>`;
 }
 
-/** 回合结束后的历史动作卡整组折叠：默认收起为「工具调用 (N)」一行，点击组头展开全部详情。
- *  失败/拒绝计数在组头聚合提示；展开状态以 `<sid>:<消息ts>` 为 key 跨重渲染保持。 */
-function renderActionGroup(actions: AiActionRecord[], groupKey: string): string {
+/** 回合结束后的历史动作卡映射为只读渲染模型 */
+function renderEnvHistoryAction(a: AiActionRecord): ActionCard {
+  return {
+    toolCallId: a.toolCallId,
+    tool: a.tool,
+    intent: a.intent,
+    summary: a.summary,
+    status: a.status,
+    envRequest: a.envRequest,
+    timeoutSeconds: a.timeoutSeconds,
+  };
+}
+
+/** 非受控工具行的紧凑 HTML（生成中工具行与历史折叠明细共用） */
+function toolLineHtml(t: { label: string; count: number }): string {
+  return `<div class="ai-tool-line">${icon('wrench')}${escapeHtml(t.label)}${t.count > 1 ? ` ×${t.count}` : ''}</div>`;
+}
+
+/** 回合结束后的历史工具调用整组折叠：默认收起为小字摘要
+ *  （调用了 N 个工具，询问了 N 个问题，写入了 N 个文件），点击摘要展开全部工具行与动作卡明细。
+ *  失败/拒绝计数在摘要右侧聚合提示；展开状态以 `<sid>:<消息ts>` 为 key 跨重渲染保持。 */
+function renderToolGroup(actions: AiActionRecord[], toolLines: AiToolLineRecord[], groupKey: string): string {
+  if (!actions.length && !toolLines.length) return '';
+  const counts = collectToolSummary(actions, toolLines);
   const expanded = expandedGroups.has(groupKey);
-  const failed = actions.filter((a) => a.status === 'failed').length;
-  const rejected = actions.filter((a) => a.status === 'rejected').length;
-  const badHtml = failed ? `<span class="ai-action-group-bad">${failed} 失败</span>` : '';
-  const warnHtml = !failed && rejected ? `<span class="ai-action-group-warn">${rejected} 已拒绝</span>` : '';
-  const cards = actions
-    .map((a) => renderActionCard({
-      toolCallId: a.toolCallId,
-      tool: a.tool,
-      intent: a.intent,
-      summary: a.summary,
-      status: a.status,
-      timeoutSeconds: a.timeoutSeconds,
-    }))
+  const summaryText = formatToolSummaryText(counts);
+  const badHtml = counts.failed ? `<span class="ai-action-group-bad">${counts.failed} 失败</span>` : '';
+  const warnHtml = !counts.failed && counts.rejected ? `<span class="ai-action-group-warn">${counts.rejected} 已拒绝</span>` : '';
+  const items = buildToolDetailItems(actions, toolLines)
+    .map((item) => item.kind === 'action'
+      ? renderActionCard(renderEnvHistoryAction(item.action))
+      : toolLineHtml(item.line))
     .join('');
   return `<div class="ai-action-group${expanded ? '' : ' collapsed'}" data-group-key="${escapeHtml(groupKey)}">
-    <div class="ai-action-group-head">
-      <span class="ai-action-group-title">${icon('wrench')} 工具调用 (${actions.length})</span>
-      <span class="ai-action-group-meta">${badHtml}${warnHtml}<span class="ai-action-group-toggle" title="${expanded ? '收起' : '展开'}">${icon(expanded ? 'arrowUp' : 'arrowDown')}</span></span>
+    <div class="ai-action-group-head" role="button" aria-expanded="${expanded}" title="${escapeHtml(summaryText)}（点击${expanded ? '收起' : '展开'}明细）">
+      <span class="ai-action-group-title">${icon('wrench')}<span>${escapeHtml(summaryText)}</span></span>
+      <span class="ai-action-group-meta">${badHtml}${warnHtml}<span class="ai-action-group-toggle" title="${expanded ? '收起' : '展开'}">${icon(expanded ? 'chevronDown' : 'chevronRight')}</span></span>
     </div>
-    <div class="ai-action-group-body">${cards}</div>
+    <div class="ai-action-group-body">${items}</div>
   </div>`;
 }
 
@@ -3253,26 +3377,11 @@ function renderMessage(m: ChatMsg, sid: string): HTMLElement {
     wrap.querySelectorAll('.ai-img-thumb').forEach((el) => hydrateImageThumb(el as HTMLElement));
   } else {
     wrap.className = 'ai-msg ai';
-    /* 时序排版:有 textLen 锚点的动作卡穿插进 content 对应位置(文本段→卡→文本段);
-       旧记录(全部无锚点)回退为末尾整组折叠「工具调用 (N)」 */
-    const hasAnchors = (m.actions ?? []).some((a) => a.textLen != null);
-    const bodyHtml = hasAnchors
-      ? interleaveActions(
-          m.content,
-          (m.actions ?? []).map((a) => ({
-            html: renderActionCard({
-              toolCallId: a.toolCallId,
-              tool: a.tool,
-              intent: a.intent,
-              summary: a.summary,
-              status: a.status,
-              timeoutSeconds: a.timeoutSeconds,
-            }),
-            textLen: a.textLen,
-          })),
-        )
-      : renderAI(m.content) + (m.actions?.length ? renderActionGroup(m.actions, `${sid}:${m.ts}`) : '');
-    wrap.innerHTML = `<div class="ai-bubble"><div class="ai-text">${bodyHtml}</div></div>`;
+    /* 回合结束后的历史整理：工具调用不再穿插打断正文，统一在正文上方折叠为小字摘要，
+       点击摘要再展开工具行与动作卡明细 */
+    const groupHtml = renderToolGroup(m.actions ?? [], m.toolLines ?? [], `${sid}:${m.ts}`);
+    const textHtml = m.content ? `<div class="ai-text">${renderAI(m.content)}</div>` : '';
+    wrap.innerHTML = `<div class="ai-bubble">${groupHtml}${textHtml}</div>`;
   }
   return wrap;
 }
@@ -3280,8 +3389,6 @@ function renderMessage(m: ChatMsg, sid: string): HTMLElement {
 function renderPending(p: Pending): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'ai-msg ai';
-  const toolLineHtml = (t: ToolLine): string =>
-    `<div class="ai-tool-line">${icon('wrench')}${escapeHtml(t.label)}${t.count > 1 ? ` ×${t.count}` : ''}</div>`;
   /* 工具行与动作卡合并为时序条目（同锚点/无文本时按到达序号排序） */
   const items: StreamItem[] = [
     ...p.tools.map((t) => ({ html: toolLineHtml(t), textLen: t.textLen, seq: t.seq })),
@@ -3486,6 +3593,105 @@ function autoResumeAfterModeSwitch(sid: string): void {
       renderHistory();
       updateSendBtn();
     }
+  });
+}
+
+/** 会话结束、退订或上下文重建：取消本地未决交互（不写 pi 回执，值不在此处）。 */
+function resetEnvRequests(key: string, ctx: ProjectContext | null = viewContext): void {
+  const state = envRequestGen.get(key);
+  if (state && ctx) {
+    const action = ctx.pendingBy.get(key.slice(key.indexOf(':') + 1))?.actions.get(state.toolCallId);
+    if (action && envRequestGens.get(action) === state.gen) envRequestGens.delete(action);
+  }
+  envRequestGen.delete(key);
+}
+
+/** 填写环境变量：值只存在于此请求期间，Rust 保存 keyring 成功后自行回应 pi。 */
+function openEnvRequest(sid: string, toolCallId: string): void {
+  /* 申请卡属于当前视图上下文。不要读取可被后台事件暂借、面板清理置空的全局别名，
+     否则项目已经打开时仍会误报「尚未就绪」，保存/拒绝也可能查到另一项目的 pending。 */
+  const ctx = viewContext;
+  if (!ctx || unmounted) { toast('当前项目尚未就绪，请稍后重试', 'error'); return; }
+  const key = `${ctx.project.id}:${sid}`;
+  const active = envRequestGen.get(key);
+  if (active?.busy) { toast('环境变量申请正在处理中', 'info'); return; }
+  const card = ctx.pendingBy.get(sid)?.actions.get(toolCallId);
+  if (!card?.requestId || !card.envRequest || card.status !== 'approving') {
+    toast('环境变量申请已过期', 'error');
+    return;
+  }
+  if (active?.toolCallId === toolCallId) { toast('该环境变量申请已处理', 'info'); return; }
+  const { requestId } = card;
+  const requestName = card.envRequest.name;
+  const gen = Symbol(requestId);
+  envRequestGens.set(card, gen);
+  const current = (): boolean => {
+    const state = envRequestGen.get(key);
+    return !unmounted && viewContext === ctx && ctx.pendingBy.get(sid)?.actions.get(toolCallId) === card
+      && card.requestId === requestId && card.status === 'approving' && envRequestGens.get(card) === gen
+      && (!state || (state.gen === gen && state.busy === undefined));
+  };
+  const release = (): boolean => {
+    const state = envRequestGen.get(key);
+    return envRequestGens.get(card) === gen && state?.gen === gen;
+  };
+  const refresh = (): void => {
+    if (sid === activeSessionId && viewContext === ctx && !unmounted) {
+      renderHistory();
+      updateSendBtn();
+    }
+  };
+  openAiEnvRequestModal({
+    name: card.envRequest.name,
+    reason: card.envRequest.reason,
+    onSave: async (value) => {
+      if (!current()) return { ok: false };
+      envRequestGen.set(key, { toolCallId, requestId, gen, busy: 'save' });
+      try {
+        // 唯一含值请求；成功即由 Rust 回执 pi，前端不追加工具结果。
+        await aiSaveEnvRequest(key, requestId, value);
+      } catch {
+        // 不回显后端错误，避免不可信错误串泄入值。
+        if (release()) envRequestGen.delete(key);
+        return { ok: false, message: '保存环境变量失败，请检查系统凭据库后重试' };
+      }
+      if (!(release() && ctx.pendingBy.get(sid)?.actions.get(toolCallId) === card && card.requestId === requestId)) return { ok: false };
+      if (release()) {
+        envRequestGens.delete(card);
+        envRequestGen.delete(key);
+        if (ctx.pendingBy.get(sid)?.actions.get(toolCallId) === card) {
+          card.status = 'succeeded';
+          card.requestId = undefined;
+          card.result = '已保存到系统凭据库';
+          refresh();
+          toast(`已保存环境变量「${requestName}」`, 'success');
+        }
+      }
+      return { ok: true };
+    },
+    onReject: async () => {
+      if (!current()) return false;
+      envRequestGen.set(key, { toolCallId, requestId, gen, busy: 'reject' });
+      try {
+        await aiRejectEnvRequest(key, requestId);
+        if (!(release() && ctx.pendingBy.get(sid)?.actions.get(toolCallId) === card && card.requestId === requestId)) return false;
+        if (release()) {
+          envRequestGens.delete(card);
+          envRequestGen.delete(key);
+          if (ctx.pendingBy.get(sid)?.actions.get(toolCallId) === card) {
+            card.status = 'rejected';
+            card.requestId = undefined;
+            refresh();
+            toast('已拒绝环境变量申请', 'info');
+          }
+        }
+        return true;
+      } catch {
+        if (release()) envRequestGen.delete(key);
+        toast('拒绝环境变量申请失败，请重试', 'error');
+        return false;
+      }
+    },
   });
 }
 
@@ -3694,6 +3900,11 @@ function onChatClick(e: MouseEvent): void {
     void cancelAsk(activeSessionId, askCancelBtn.dataset.actAskCancel ?? '');
     return;
   }
+  const envBtn = target.closest('[data-act-env-request]') as HTMLElement | null;
+  if (envBtn) {
+    openEnvRequest(activeSessionId, envBtn.dataset.actEnvRequest ?? '');
+    return;
+  }
   /* confirm 确认卡【确认】/【取消】按钮 */
   const confirmYesBtn = target.closest('[data-act-confirm-yes]') as HTMLElement | null;
   if (confirmYesBtn) {
@@ -3733,9 +3944,10 @@ function onChatClick(e: MouseEvent): void {
       else expandedGroups.delete(key);
       group.classList.toggle('collapsed');
       const toggle = groupHead.querySelector('.ai-action-group-toggle') as HTMLElement | null;
+      groupHead.setAttribute('aria-expanded', String(willExpand));
       if (toggle) {
         toggle.title = willExpand ? '收起' : '展开';
-        toggle.innerHTML = icon(willExpand ? 'arrowUp' : 'arrowDown');
+        toggle.innerHTML = icon(willExpand ? 'chevronDown' : 'chevronRight');
       }
     }
     return;
@@ -4872,7 +5084,9 @@ async function startIdleStagedMessage(
   if (!s) throw new Error('会话未加载');
   removeStagedLocal(ctx, sid, id);
   const leftover = ctx.pendingBy.get(sid) ?? null;
-  if (leftover?.text.trim()) pushAssistantMessage(s, leftover.text, collectActions(leftover));
+  if (leftover && (leftover.text.trim() || leftover.actions.size > 0 || leftover.tools.length > 0)) {
+    pushAssistantMessage(s, leftover.text, collectActions(leftover), collectToolLines(leftover));
+  }
   s.messages.push(message);
   ctx.pendingBy.set(sid, emptyPending());
   ctx.stoppedSessions.delete(sid);
@@ -4922,8 +5136,8 @@ function deliverStagedMessage(sid: string, id: string, message: ChatMsg): void {
   const s = sessions.get(sid);
   if (!s) return;
   const p = pendingBy.get(sid) ?? null;
-  if (p && (p.text.trim() || p.actions.size > 0)) {
-    pushAssistantMessage(s, p.text, collectActions(p));
+  if (p && (p.text.trim() || p.actions.size > 0 || p.tools.length > 0)) {
+    pushAssistantMessage(s, p.text, collectActions(p), collectToolLines(p));
   }
   s.messages.push(message);
   const stopped = eventContext?.stoppedSessions.has(sid) ?? false;
@@ -4978,10 +5192,10 @@ export function flushAiPendingOutput(): Promise<void> {
       if (s.messages.length > 0) jobs.push(persistSession(s, ctx, true));
     }
     for (const [sid, p] of ctx.pendingBy.entries()) {
-      if (!p || !p.text.trim()) continue;
+      if (!p || (!p.text.trim() && p.actions.size === 0 && p.tools.length === 0)) continue;
       const s = ctx.sessions.get(sid);
       if (!s) continue;
-      pushAssistantMessage(s, p.text, collectActions(p));
+      pushAssistantMessage(s, p.text, collectActions(p), collectToolLines(p));
       ctx.pendingBy.set(sid, { phase: 'error', text: '', error: p.error, tools: [], actions: new Map() });
       jobs.push(persistSession(s, ctx, true));
     }
@@ -5187,8 +5401,8 @@ async function send(textOverride?: string): Promise<void> {
      所以能走到这里发起新一轮）：先定稿落盘再 push 新用户消息，否则下面的 emptyPending
      会把它直接抹掉——这正是「最后一段输出被吞」的最后一环。 */
   const leftover = pendingBy.get(sid) ?? null;
-  if (leftover && leftover.text.trim()) {
-    pushAssistantMessage(s, leftover.text, collectActions(leftover));
+  if (leftover && (leftover.text.trim() || leftover.actions.size > 0 || leftover.tools.length > 0)) {
+    pushAssistantMessage(s, leftover.text, collectActions(leftover), collectToolLines(leftover));
     void persistSession(s, ctx);
   }
 

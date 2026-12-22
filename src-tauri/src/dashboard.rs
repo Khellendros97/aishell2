@@ -236,6 +236,23 @@ pub(crate) async fn render(
     out
 }
 
+/// stderr 错误摘要：未超上限原样返回；超长时保留头部定位信息与尾部异常结论
+/// （Python traceback 最后一行才是 ModuleNotFoundError 等根因，只截前段会只剩栈帧）。
+fn stderr_excerpt(stderr: &str) -> String {
+    let t = stderr.trim();
+    let total = t.chars().count();
+    if total <= STDERR_SNIPPET {
+        return t.to_string();
+    }
+    let head = 200usize;
+    let sep = "\n…（中间省略）…\n";
+    let tail = STDERR_SNIPPET - head - sep.chars().count();
+    let head_s: String = t.chars().take(head).collect();
+    let tail_chars: Vec<char> = t.chars().collect();
+    let tail_s: String = tail_chars[tail_chars.len() - tail..].iter().collect();
+    format!("{head_s}{sep}{tail_s}")
+}
+
 async fn render_inner(
     actions: &Arc<AiActions>,
     store: &Arc<Store>,
@@ -305,14 +322,14 @@ async fn render_inner(
         return fail("仪表盘脚本执行超时，已终止".to_string());
     }
     if result.exit_code != Some(0) {
-        let stderr: String = result.stderr.chars().take(STDERR_SNIPPET).collect();
+        let stderr = stderr_excerpt(&result.stderr);
         return fail(format!(
             "仪表盘脚本退出码 {}：{}",
             result.exit_code.unwrap_or(-1),
-            if stderr.trim().is_empty() {
+            if stderr.is_empty() {
                 "无错误输出"
             } else {
-                stderr.trim()
+                stderr.as_str()
             }
         ));
     }
@@ -712,5 +729,15 @@ mod tests {
         let r = render(&actions, &store, "p1").await.unwrap();
         assert!(r.spec.is_none());
         assert!(r.error.unwrap_or_default().contains('3'), "应带退出码");
+    }
+
+    #[test]
+    fn stderr_excerpt_keeps_tail_exception_line() {
+        let short = "Traceback\n  File \"dashboard.py\", line 5\nModuleNotFoundError: No module named 'aishell'";
+        assert_eq!(stderr_excerpt(short), short);
+        let long = format!("{}\nModuleNotFoundError: No module named 'aishell'", "stack frame\n".repeat(400));
+        let out = stderr_excerpt(&long);
+        assert!(out.contains("ModuleNotFoundError: No module named 'aishell'"));
+        assert!(out.chars().count() <= STDERR_SNIPPET);
     }
 }

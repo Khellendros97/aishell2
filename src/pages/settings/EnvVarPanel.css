@@ -1,0 +1,28 @@
+/* 环境变量设置：沿用设计令牌及亮暗主题，只呈现变量名和操作，不提供值列或回显控件。 */
+.settings-page .env-panel .panel-head { align-items: flex-start; }
+.settings-page .env-panel .panel-head .hint { margin-top: 6px; line-height: 1.6; }
+.settings-page .env-refreshing { margin-bottom: 8px; }
+.settings-page .env-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 44px 20px; border: 1px dashed var(--border); border-radius: var(--radius-m);
+  color: var(--text-1); text-align: center;
+}
+.settings-page .env-empty > .ic { font-size: 24px; color: var(--text-2); }
+.settings-page .env-load-error { border-style: solid; border-color: var(--red); background: var(--red-dim); }
+.settings-page .env-load-error > .ic, .settings-page .env-load-error p { color: var(--red); }
+.settings-page .env-load-error p { overflow-wrap: anywhere; line-height: 1.6; }
+.settings-page .env-list { display: grid; gap: 8px; }
+.settings-page .env-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px 10px 14px; }
+.settings-page .env-card-name { display: flex; align-items: center; gap: 9px; min-width: 0; color: var(--text-1); }
+.settings-page .env-card-name code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 13px; font-weight: 500; color: var(--text-0); user-select: text; }
+.settings-page .env-card-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.settings-page .env-value-button { color: var(--accent); }
+.settings-page .env-dialog { width: 480px; }
+.settings-page .env-dialog .input { font-family: var(--font-mono); }
+.settings-page .env-value-hint { margin-top: 5px; line-height: 1.5; }
+.settings-page .env-dialog .form-error { overflow-wrap: anywhere; line-height: 1.6; }
+@media (max-width: 480px) {
+  .settings-page .env-card { flex-wrap: wrap; }
+  .settings-page .env-card-name { flex-basis: 100%; }
+  .settings-page .env-card-actions { margin-left: auto; }
+}

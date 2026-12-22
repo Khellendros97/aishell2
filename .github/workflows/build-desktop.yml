@@ -125,6 +125,18 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
 
+      # 防呆校验：确认 Python SDK 已打进 .app（pysdk 经基础 tauri.conf.json 的 bundle.resources 分发，
+      # 漏打包时 Mac 仪表盘 / py 工具会在运行时 import aishell 失败，放到 CI 构建期直接报错）。
+      - name: 校验 .app 内置 Python SDK
+        run: |
+          app_dir=$(ls -d src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -n 1)
+          if [ ! -f "$app_dir/Contents/Resources/resources/pysdk/aishell/__init__.py" ] && [ ! -f "$app_dir/Contents/Resources/pysdk/aishell/__init__.py" ]; then
+            echo "::error::.app 缺少内置 pysdk，请检查 tauri.conf.json 的 bundle.resources"
+            ls -la "$app_dir/Contents/Resources/" || true
+            exit 1
+          fi
+          echo "pysdk 已打入: $app_dir"
+
       - uses: actions/upload-artifact@v4
         with:
           name: aishell-macos-${{ matrix.arch }}

@@ -841,9 +841,26 @@ pub struct AiActionRecord {
     /// run_command 使用的整体超时秒数；旧记录无此字段
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
-    /// 动作开始时已生成文本长度（content 内时序锚点，前端据此穿插动作卡）；旧记录无此字段
+    /// 动作开始时已生成文本长度（content 内时序锚点，前端据此排序折叠明细）；旧记录无此字段
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_len: Option<u32>,
+    /// 到达序号（展开明细时与工具行按到达顺序排序）；旧记录无此字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// 非受控工具活动行记录（read/grep 等，随 assistant 消息持久化用于回合后折叠摘要明细）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiToolLineRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub label: String,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_len: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1032,6 +1049,9 @@ pub struct ChatMsg {
     /// AI 动作审计（本轮回复中工具动作的意图/目标/最终状态，不含完整输出）；旧会话按空。
     #[serde(default)]
     pub actions: Vec<AiActionRecord>,
+    /// 非受控工具活动行记录（回合结束后折叠进工具摘要明细）；旧会话无此字段按空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_lines: Vec<AiToolLineRecord>,
     pub ts: i64,
 }
 
@@ -1166,6 +1186,9 @@ pub struct AppState {
     /// 旧配置无此字段按空 map 解析。
     #[serde(default)]
     pub server_last_visit: HashMap<String, i64>,
+    /// 仅保存 id 和名称；值只存 keyring 的 env:<id> 账号，不进 JSON。
+    #[serde(default)]
+    pub env_vars: Vec<crate::env_vars::EnvVarInfo>,
 }
 
 /// Xshell 扫描产物：服务器 + 其相对 Sessions 目录（空串 = 根目录未分类）。
@@ -1298,6 +1321,68 @@ pub fn test_store(dir: PathBuf) -> Store {
     Store::with_secrets(dir, std::sync::Arc::new(MemorySecrets::default())).unwrap()
 }
 
+/// 测试专用：与 Store 共用 SecretStore，用于验证冲突、失败和回滚，不碰真实 keyring。
+#[cfg(test)]
+fn test_store_with_secrets(dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Store {
+    Store::with_secrets(dir, secrets).unwrap()
+}
+
+/// 测试专用：内存密钥库加注入开关，验证失败恢复及接口不跨条目影响。
+#[cfg(test)]
+#[derive(Default)]
+struct SpySecrets {
+    values: Mutex<HashMap<String, String>>,
+    calls: Mutex<Vec<(&'static str, String)>>,
+    failure: Mutex<Option<(&'static str, Option<String>)>>,
+    default_missing: Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl SpySecrets {
+    fn fail_next(&self, operation: &'static str, account: Option<&str>) {
+        *self.failure.lock().unwrap() = Some((operation, account.map(str::to_owned)));
+    }
+    fn called(&self, operation: &'static str, account: &str) -> usize {
+        self.calls.lock().unwrap().iter().filter(|(kind, key)| *kind == operation && key == account).count()
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for SpySecrets {
+    fn get(&self, account: &str) -> Result<String, String> {
+
+        self.calls.lock().unwrap().push(("get", account.into()));
+        if let Some((kind, target)) = self.failure.lock().unwrap().take_if(|(kind, target)| {
+            *kind == "get" && target.as_deref().is_none_or(|expected| expected == account)
+        }) {
+            drop((kind, target));
+            return Err("模拟读取失败".into());
+        }
+        self.values.lock().map_err(|_| "secrets 锁损坏".to_string())?.get(account).cloned()
+            .ok_or_else(|| format!("密钥不存在: {account}"))
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+
+        self.calls.lock().unwrap().push(("set", account.into()));
+        if let Some((_, target)) = self.failure.lock().unwrap().take_if(|(kind, target)| {
+            *kind == "set" && target.as_deref().is_none_or(|expected| expected == account)
+        }) { drop(target); return Err("模拟保存失败".into()); }
+        self.values.lock().map_err(|_| "secrets 锁损坏".to_string())?.insert(account.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(("delete", account.into()));
+        if let Some((_, target)) = self.failure.lock().unwrap().take_if(|(kind, target)| {
+            *kind == "delete" && target.as_deref().is_none_or(|expected| expected == account)
+        }) { drop(target); return Err("模拟删除失败".into()); }
+        let mut values = self.values.lock().map_err(|_| "secrets 锁损坏".to_string())?;
+        let missing = self.default_missing.lock().unwrap().as_deref() == Some(account);
+        if missing { return Err(format!("密钥不存在: {account}")); }
+        values.remove(account);
+        Ok(())
+    }
+}
+
 /// 测试专用：绕过 upsert_server 的业务校验直接写入/覆盖服务器，
 /// 用于构造合法 API 到不了的非法堡垒机绑定态（幽灵/非堡垒机引用、链式跳板）做错误路径测试。
 #[cfg(test)]
@@ -1333,6 +1418,8 @@ pub struct Store {
     config_dir: PathBuf,
     state: Mutex<AppState>,
     secrets: std::sync::Arc<dyn SecretStore>,
+    /// 环境变量的 keyring + 配置是一个跨资源事务，独立串行化避免保存/删除回滚互相覆盖。
+    env_ops: Mutex<()>,
 }
 
 const STATE_FILE: &str = "aishell.json";
@@ -1417,6 +1504,9 @@ fn redact_session(session: &mut ChatSession, known: &[String]) -> bool {
             crate::redact::harvest_secrets(&a.summary, &mut secrets);
             crate::redact::harvest_secrets(&a.intent, &mut secrets);
         }
+        for t in &msg.tool_lines {
+            crate::redact::harvest_secrets(&t.label, &mut secrets);
+        }
     }
     secrets.sort();
     secrets.dedup();
@@ -1439,6 +1529,9 @@ fn redact_session(session: &mut ChatSession, known: &[String]) -> bool {
         for a in &mut msg.actions {
             redact_field(&mut a.summary);
             redact_field(&mut a.intent);
+        }
+        for t in &mut msg.tool_lines {
+            redact_field(&mut t.label);
         }
     }
     changed
@@ -1556,6 +1649,7 @@ impl Store {
             config_dir,
             state: Mutex::new(state),
             secrets,
+            env_ops: Mutex::new(()),
         };
         // 服务器凭据迁移必须先于 known_secrets：会话脱敏应读取迁移后的
         // credential:<id>，不能在旧 server:<id> 已删除后才发现新凭据。
@@ -1652,12 +1746,203 @@ impl Store {
 
     /// 先写 aishell.json.tmp 再 rename，避免半截文件。
     fn persist_locked(&self, state: &AppState) -> Result<(), String> {
-        let json =
-            serde_json::to_string_pretty(state).map_err(|e| format!("序列化状态失败: {e}"))?;
+        let json = serde_json::to_vec_pretty(state).map_err(|e| format!("序列化状态失败: {e}"))?;
+        self.replace_state_file(&json)
+    }
+
+    fn replace_state_file(&self, json: &[u8]) -> Result<(), String> {
         let tmp = self.config_dir.join(format!("{STATE_FILE}.tmp"));
         fs::write(&tmp, json).map_err(|e| format!("写入临时文件失败: {e}"))?;
         fs::rename(&tmp, self.config_dir.join(STATE_FILE))
             .map_err(|e| format!("原子替换配置文件失败: {e}"))
+    }
+
+    /// 用候选快照生成临时配置，仅改变环境的元数据键名，原子替换后恢复候选字段。
+    /// 出错时候选列表保持旧值，下一次调用不会把未提交数据带入。
+    fn persist_env_vars_locked(&self, state: &mut AppState) -> Result<(), String> {
+        let previous = state.env_vars.clone();
+        let mut map = serde_json::to_value(&*state)
+            .map_err(|e| format!("序列化状态失败: {e}"))?;
+        let root = map.as_object_mut().ok_or("配置不是对象")?;
+        if root.contains_key("__pendingEnvVars") { return Err("配置字段冲突，未写入环境变量".into()); }
+        let children = root.remove("envVars").ok_or("配置缺少环境变量列表")?;
+        root.insert("__pendingEnvVars".into(), children);
+        let result = (|| {
+            let children = map.as_object_mut().ok_or("配置不是对象")?
+                .remove("__pendingEnvVars").ok_or("缺少环境变量候选列表")?;
+            map.as_object_mut().ok_or("配置不是对象")?.insert("envVars".into(), children);
+            let json = serde_json::to_vec_pretty(&map).map_err(|e| format!("序列化状态失败: {e}"))?;
+            self.replace_state_file(&json)?;
+            self.load_persisted_env_vars().map(|_| ())
+        })();
+        if result.is_err() { state.env_vars = previous; }
+        result
+    }
+
+    fn load_persisted_env_vars(&self) -> Result<AppState, String> {
+        let path = self.config_dir.join(STATE_FILE);
+        let raw = fs::read(path).map_err(|e| format!("重新读取配置文件失败: {e}"))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("重新读取配置状态失败: {e}"))
+    }
+
+    /// 环境变量列表不触碰 SecretStore；仅返回元数据。
+    pub fn env_var_list(&self) -> Result<Vec<crate::env_vars::EnvVarInfo>, String> {
+        Ok(self.state.lock()
+            .map_err(|_| "store 状态锁损坏".to_string())?
+            .env_vars.clone())
+    }
+
+    /// 返回全部已配置的环境变量用于子进程装配；这是值仅可在后端使用的一项出口。
+    pub fn env_vars_for_process(&self) -> Result<Vec<(String, String)>, String> {
+        let _env_guard = self.env_ops.lock().map_err(|_| "环境变量事务锁损坏".to_string())?;
+        let snapshot = self.state.lock().map_err(|_| "store 状态锁损坏".to_string())?;
+        Self::env_values_for_process(&self.secrets, &snapshot.env_vars)
+    }
+
+    fn env_values_for_process(
+        secrets: &Arc<dyn SecretStore>,
+        list: &[crate::env_vars::EnvVarInfo],
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut values = Vec::with_capacity(list.len());
+        for info in list {
+            let value = secrets.get(&crate::env_vars::account(&info.id))
+                .map_err(|_| crate::env_vars::secret_error("读取环境变量"))?;
+            crate::env_vars::validate_secret(&value)
+                .map_err(|_| format!("环境变量 {} 的数据无效，请在环境变量设置中重新保存", info.name))?;
+            values.push((info.name.clone(), value));
+        }
+        Ok(values)
+    }
+
+    /// 按请求名返回环境变量值（Windows 名称大小写不敏感）；任一项未配置或读取/校验失败则报错。
+    pub fn env_var_names(&self, names: &[String]) -> Result<Vec<(String, String)>, String> {
+        let _env_guard = self.env_ops.lock().map_err(|_| "环境变量事务锁损坏".to_string())?;
+        let mut requested = Vec::with_capacity(names.len());
+        let mut missing = Vec::new();
+        for name in names {
+            let snapshot = self.state.lock().map_err(|_| "store 状态锁损坏".to_string())?;
+            match snapshot.env_vars.iter().find(|info| info.name.eq_ignore_ascii_case(name)) {
+                Some(info) => requested.push(info.clone()),
+                None => missing.push(name.clone()),
+            }
+        }
+        let values = Self::env_values_for_process(&self.secrets, &requested)?;
+        if let Some(name) = missing.first() {
+            return Err(format!("环境变量 {name} 未配置，请检查环境变量设置"));
+        }
+        Ok(values.into_iter().zip(names.iter().cloned()).map(|((_, value), name)| (name, value)).collect())
+    }
+
+    /// 密钥与元数据在 Store 状态锁内联合更新，任一步失败均不发布不完整配置。
+    /// 新建必须给非空值，更新传 None 保留原值；ID 在重命名时不变。
+    pub fn save_env_var(
+        &self,
+        id: Option<String>,
+        name: String,
+        value: Option<String>,
+    ) -> Result<crate::env_vars::EnvVarInfo, String> {
+        crate::env_vars::validate_name(&name)?;
+        let _env_guard = self.env_ops.lock().map_err(|_| "环境变量事务锁损坏".to_string())?;
+        let value = match (id.as_ref(), value) {
+            (None, None) => return Err("新建环境变量时必须填写非空值".into()),
+            (None, Some(value)) if value.is_empty() => return Err("新建环境变量时必须填写非空值".into()),
+            (_, Some(value)) => {
+                crate::env_vars::validate_secret(&value)?;
+                Some(value)
+            }
+            (Some(_), None) => None,
+        };
+        let mut guard = self.state.lock().map_err(|_| "store 状态锁损坏".to_string())?;
+        let old_state = guard.clone();
+        let mut candidate = old_state.clone();
+        let (info, replace_secret, previous) = if let Some(id) = id {
+            guard.env_vars.iter().find(|item| item.id == id)
+                .ok_or_else(|| format!("环境变量不存在，可能已被删除：{id}"))?;
+            if guard.env_vars.iter().filter(|item| item.id == id).count() != 1 {
+                return Err("环境变量配置异常：存在重复条目，请先修复配置".into());
+            }
+            let account = crate::env_vars::account(&id);
+            let previous = if value.is_some() {
+                Some(self.secrets.get(&account)
+                    .map_err(|_| crate::env_vars::secret_error("读取原环境变量"))?)
+            } else { None };
+            (crate::env_vars::EnvVarInfo { id, name }, value.is_some(), previous)
+        } else {
+            let mut id = crate::env_vars::new_id();
+            while guard.env_vars.iter().any(|item| item.id == id) { id = crate::env_vars::new_id(); }
+            (crate::env_vars::EnvVarInfo { id, name }, true, None)
+        };
+        if guard.env_vars.iter().any(|other| other.name.eq_ignore_ascii_case(&info.name)
+            && Some(&other.id) != Some(&info.id))
+        {
+            return Err(format!("环境变量名已存在（Windows 不区分大小写）：{}", info.name));
+        }
+        match candidate.env_vars.iter_mut().find(|item| item.id == info.id) {
+            Some(slot) => slot.name = info.name.clone(),
+            None => candidate.env_vars.push(info.clone()),
+        };
+        let account = crate::env_vars::account(&info.id);
+        if let Some(value) = value.as_deref() {
+            if self.secrets.set(&account, value).is_err() {
+                return Err(crate::env_vars::secret_error("保存环境变量"));
+            }
+        }
+        let persisted = self.persist_env_vars_locked(&mut candidate);
+        if let Err(error) = persisted {
+            if replace_secret {
+                match previous.as_deref() {
+                    Some(old) => { let _ = self.secrets.set(&account, old); }
+                    None => { let _ = self.secrets.delete(&account); }
+                }
+            }
+            return Err(error);
+        }
+        // 落盘后在持有 Store 状态锁期间重读，核对完整列表及当前条目，避免留下损坏配置。
+        let expected = candidate.env_vars.clone();
+        let fresh = self.load_persisted_env_vars().map(|stored| stored.env_vars);
+        if !fresh.is_ok_and(|actual| actual == expected) {
+            if let Ok(raw) = serde_json::to_vec_pretty(&old_state) {
+                let _ = self.replace_state_file(&raw);
+            }
+            if let Some(old) = previous.as_deref() {
+                let _ = self.secrets.set(&account, old);
+            } else {
+                let _ = self.secrets.delete(&account);
+            }
+            return Err("环境变量保存后读取校验失败，已尝试恢复原配置".into());
+        }
+        guard.env_vars = candidate.env_vars;
+        Ok(info)
+    }
+
+    /// 先移除密钥再丢弃元数据；删除或落盘失败恢复旧值，避免配置指向缺失的密钥。
+    /// 不存在的 ID 幂等成功，不触碰其他条目的密钥。
+    pub fn delete_env_var(&self, id: &str) -> Result<(), String> {
+        let _env_guard = self.env_ops.lock().map_err(|_| "环境变量事务锁损坏".to_string())?;
+        let mut guard = self.state.lock().map_err(|_| "store 状态锁损坏".to_string())?;
+        let previous_state = guard.clone();
+        if !guard.env_vars.iter().any(|info| info.id == id) { return Ok(()); }
+        let account = crate::env_vars::account(id);
+        let previous = self.secrets.get(&account)
+            .map_err(|_| crate::env_vars::secret_error("读取原环境变量"))?;
+        self.secrets.delete(&account)
+            .map_err(|_| crate::env_vars::secret_error("删除环境变量"))?;
+        let mut candidate = guard.clone();
+        candidate.env_vars.retain(|info| info.id != id);
+        if let Err(error) = self.persist_env_vars_locked(&mut candidate) {
+            let _ = self.secrets.set(&account, &previous);
+            return Err(error);
+        }
+        let fresh = self.load_persisted_env_vars().map(|stored| stored.env_vars);
+        if !fresh.is_ok_and(|actual| actual == candidate.env_vars) {
+            if let Ok(raw) = serde_json::to_vec_pretty(&previous_state) {
+                let _ = self.replace_state_file(&raw);
+            }
+            let _ = self.secrets.set(&account, &previous);
+            return Err("环境变量删除后读取校验失败，已尝试恢复原配置".into());
+        }
+        guard.env_vars = candidate.env_vars;
+        Ok(())
     }
 
     /// 将旧的 server:<serverId> 密钥迁移到确定性的 credential:<credentialId>。
@@ -3121,6 +3406,11 @@ impl Store {
             .collect();
         let guard = self.state.lock();
         if let Ok(g) = guard {
+            for info in &g.env_vars {
+                if let Ok(v) = self.secrets.get(&crate::env_vars::account(&info.id)) {
+                    out.push(v);
+                }
+            }
             for credential in &g.credentials {
                 if let Ok(v) = self
                     .secrets
@@ -3936,12 +4226,47 @@ mod tests {
             pcap_refs: vec![],
             image_refs: vec![],
             actions: vec![],
+            tool_lines: Vec::new(),
             ts: 1,
         }
     }
 
+    #[test]
+    fn chat_msg_tool_lines_serde_camel_case() {
+        let mut msg = test_chat_msg("assistant", "正文");
+        msg.tool_lines = vec![AiToolLineRecord {
+            tool: Some("read".to_string()),
+            label: "read src/a.ts".to_string(),
+            count: 3,
+            text_len: Some(12),
+            seq: Some(5),
+        }];
+        msg.actions = vec![AiActionRecord {
+            tool_call_id: "c1".to_string(),
+            tool: "write".to_string(),
+            intent: "写文件".to_string(),
+            summary: "已写入".to_string(),
+            status: "succeeded".to_string(),
+            timeout_seconds: None,
+            text_len: Some(12),
+            seq: Some(6),
+        }];
+        let v = serde_json::to_value(&msg).unwrap();
+        assert_eq!(v["toolLines"][0]["textLen"], 12);
+        assert_eq!(v["toolLines"][0]["count"], 3);
+        assert_eq!(v["actions"][0]["seq"], 6);
+        let back: ChatMsg = serde_json::from_value(v).unwrap();
+        assert_eq!(back.tool_lines[0].count, 3);
+        // 旧版无 toolLines 字段消息反序列化兼容为空
+        let mut old_v = serde_json::to_value(test_chat_msg("assistant", "旧消息")).unwrap();
+        old_v.as_object_mut().unwrap().remove("toolLines");
+        let legacy: ChatMsg = serde_json::from_value(old_v).unwrap();
+        assert!(legacy.tool_lines.is_empty());
+    }
+
     fn sample_state() -> AppState {
         AppState {
+            env_vars: vec![],
             settings: Settings {
                 workspace_dir: Some("D:\\AIShellWorkspace".to_string()),
                 llm: LlmConfig::default(),
@@ -4104,8 +4429,10 @@ mod tests {
                                 summary: "执行命令：node -v".to_string(),
                                 status: "succeeded".to_string(),
                                 timeout_seconds: Some(10),
+                                seq: None,
                                 text_len: Some(160),
                             }],
+                            tool_lines: Vec::new(),
                             ts: 1_752_000_000_001,
                         }],
                     }],
@@ -6830,6 +7157,7 @@ mod tests {
             pcap_refs: vec![],
             image_refs: vec![],
             actions: vec![],
+            tool_lines: Vec::new(),
             ts: 1,
         };
         // upsert 时脱敏：明文不进内存态，也不进落盘（硬约束：密码永不进 JSON）
@@ -6861,8 +7189,10 @@ mod tests {
                             .to_string(),
                         status: "succeeded".to_string(),
                         timeout_seconds: None,
+                        seq: None,
                         text_len: None,
                     }],
+                    tool_lines: Vec::new(),
                     ts: 2,
                 },
             ],
@@ -8685,5 +9015,234 @@ mod tests {
             .unwrap()
             .browser_history
             .is_empty());
+    }
+    /// Windows 环境名约束与唯一性；原值只在 SecretStore，失败不污染列表、配置和密钥。
+    #[test]
+    fn env_vars_validate_roundtrip_and_reject_duplicates() {
+        let dir = temp_config_dir("env-roundtrip");
+        let store = test_store(dir.clone());
+        let secret = "test-value-never-return-\u{2603} $HOME";
+        for invalid in ["", "1ABC", "A-B", "A B", "Ä", "A_B\n", "a\u{0}"] {
+            assert!(store.save_env_var(None, invalid.into(), Some(secret.into())).is_err());
+        }
+        for invalid in ["A".repeat(129), "1".to_string() + &"A".repeat(128)] {
+            assert!(store.save_env_var(None, invalid, Some(secret.into())).is_err());
+        }
+        assert!(store.save_env_var(None, "_valid9".into(), None).is_err());
+        assert!(store.save_env_var(None, "A".into(), Some(String::new())).is_err());
+        for invalid in ["a\0b", "\0"].into_iter() {
+            assert!(store.save_env_var(None, "A".into(), Some(invalid.into())).is_err());
+        }
+        assert!(store.env_var_list().unwrap().is_empty());
+        let info = store.save_env_var(None, "A_".into(), Some(secret.into())).unwrap();
+        assert_eq!(store.env_var_names(&["a_".into()]).unwrap(), vec![("a_".to_string(), secret.to_string())]);
+        assert!(store.env_var_names(&["b".into()]).is_err());
+        assert!(store.env_var_names(&[]).unwrap().is_empty());
+        assert_eq!(store.env_var_names(&["a_".into(), "A_".into()]).unwrap(), vec![("a_".into(), secret.into()), ("A_".into(), secret.into())]);
+        assert!(store.env_var_names(&["A_".into(), "missing".into()]).is_err());
+        for invalid in ["\u{0}", "a\u{0}", "value\u{0}"] {
+            assert!(store.save_env_var(Some(info.id.clone()), invalid.to_string(), Some("err-value".into())).is_err());
+        }
+        store.save_env_var(None, "token".into(), Some("v".into())).unwrap();
+        assert!(store.save_env_var(None, "TOKEN".into(), Some("bad".into())).is_err());
+        // 失败时的空值不得将已有值抹去，也不能被用作删除值。
+        store.save_env_var(Some(info.id.clone()), "renamed".into(), None).unwrap();
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("renamed".into(), secret.into()), ("token".into(), "v".into())]);
+        let back = store.env_var_list().unwrap();
+        assert_eq!(back[0].id, info.id);
+        assert_eq!(back[0].name, "renamed");
+        let json = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!json.contains(secret));
+        assert!(!json.contains("\"value\""));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["envVars"][0].as_object().unwrap().len(), 2);
+        let json_info: crate::env_vars::EnvVarInfo = serde_json::from_value(value["envVars"][0].clone()).unwrap();
+        assert_eq!(json_info, back[0]);
+        let serialized = serde_json::to_string(&back[0]).unwrap();
+        assert!(!serialized.contains("value") && !serialized.contains(secret));
+        let secrets = store.secrets.clone();
+        drop(store);
+        let reopened = test_store_with_secrets(dir, secrets);
+        assert_eq!(reopened.env_var_list().unwrap(), back);
+        assert_eq!(reopened.env_vars_for_process().unwrap(), vec![("renamed".into(), secret.into()), ("token".into(), "v".into())]);
+    }
+
+    #[test]
+    fn env_vars_length_max_and_empty_values_are_preserved() {
+        let dir = temp_config_dir("env-max");
+        let store = test_store(dir.clone());
+        let name = format!("A{}", "z8".repeat(63) + "_");
+        assert_eq!(name.len(), crate::env_vars::ENV_NAME_MAX);
+        let info = store.save_env_var(None, name.clone(), Some("initial".into())).unwrap();
+        store.save_env_var(Some(info.id), name.clone(), Some(String::new())).unwrap();
+        assert_eq!(store.env_var_names(std::slice::from_ref(&name)).unwrap(), vec![(name.clone(), String::new())]);
+        // 编辑另一个环境变量时，其它条目的大小写和值必须保持；所见名称即有效名。
+        let other = store.save_env_var(None, "B".into(), Some("b".into())).unwrap();
+        let renamed = store.save_env_var(Some(other.id.clone()), "c".into(), None).unwrap();
+        assert_eq!(renamed.id, other.id);
+        assert_eq!(renamed.name, "c");
+        assert!(store.save_env_var(Some(other.id), "b".into(), Some("c".into())).is_ok());
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![(name, String::new()), ("b".into(), "c".into())]);
+        let on_disk = fs::read(dir.join(STATE_FILE)).unwrap();
+        assert_eq!(serde_json::from_slice::<AppState>(&on_disk).unwrap().env_vars, store.env_var_list().unwrap());
+        drop(store);
+    }
+
+    #[test]
+    fn env_vars_keep_other_secrets_and_delete_is_idempotent() {
+        let dir = temp_config_dir("env-delete");
+        let spy = Arc::new(SpySecrets::default());
+        let store = test_store_with_secrets(dir.clone(), spy.clone());
+        // 存入无关凭据借方，验证环境变量删除不会触碰其他 keyring 账号。
+        spy.set("credential:cred-safe", "other-secret").unwrap();
+        let info = store.save_env_var(None, "DELETE_ME".into(), Some("v".into())).unwrap();
+        let account = format!("env:{}", info.id);
+        store.delete_env_var(&info.id).unwrap();
+        assert_eq!(spy.called("delete", &account), 1, "重复删除不能再次动密钥");
+        store.delete_env_var(&info.id).unwrap();
+        assert!(store.env_var_list().unwrap().is_empty());
+        assert!(store.env_var_names(&["DELETE_ME".into()]).is_err());
+        assert_eq!(spy.get("credential:cred-safe").unwrap(), "other-secret");
+        assert_eq!(spy.called("delete", "credential:cred-safe"), 0);
+        let fresh = store.save_env_var(None, "DELETE_ME".into(), Some("next".into())).unwrap();
+        assert_ne!(info.id, fresh.id);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("DELETE_ME".into(), "next".into())]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("DELETE_ME".into(), "next".into())]);
+    }
+
+    #[test]
+    fn env_vars_legacy_config_and_secret_failures_do_not_mutate_state() {
+        let dir = temp_config_dir("env-legacy");
+        fs::write(dir.join(STATE_FILE), r#"{"settings":{"workspaceDir":null,"llm":{"modelId":"m","baseUrl":"u","effort":"low"},"search":{"enabled":false},"theme":"dark"},"servers":[],"projects":[],"sessions":{}}"#).unwrap();
+        let store = test_store(dir.clone());
+        assert!(store.env_var_list().unwrap().is_empty());
+        store.delete_env_var("missing").unwrap();
+        let spy = Arc::new(SpySecrets::default());
+        let store = test_store_with_secrets(dir, spy.clone());
+        *spy.default_missing.lock().unwrap() = Some("env:legacy-orphan".into());
+        let info = store.save_env_var(None, "API_TOKEN".into(), Some("first".into())).unwrap();
+        let account = format!("env:{}", info.id);
+        let before = fs::read(store.config_dir.join(STATE_FILE)).unwrap();
+        assert_eq!(spy.called("set", &account), 1);
+        assert!(store.state.lock().unwrap().settings.workspace_dir.is_none());
+        // 元数据缺失对应密钥应拒绝，不能将空串交给子进程，也不能改另一项的键。
+        let id = info.id.clone();
+        spy.set(&account, "good-before-tamper").unwrap();
+        store.state.lock().unwrap().env_vars[0].id = "missing-only".into();
+        assert_eq!(store.env_var_list().unwrap()[0].id, "missing-only");
+        assert_eq!(spy.called("delete", &account), 0);
+        assert!(store.env_vars_for_process().is_err());
+        assert!(store.save_env_var(Some(id.clone()), "API_LOGIN".into(), None).is_err());
+        assert_eq!(store.env_var_list().unwrap()[0].id, "missing-only");
+        assert_eq!(spy.called("delete", &account), 0);
+        assert_eq!(fs::read(store.config_dir.join(STATE_FILE)).unwrap(), before);
+        // 模拟被篡改的 NUL 值必须拒绝（永远不注入子进程）。
+        spy.set(&account, "bad\0value").unwrap();
+        assert!(store.env_vars_for_process().is_err());
+        assert!(store.save_env_var(Some(id.clone()), "API_LOGIN".into(), None).is_err());
+        assert_eq!(store.env_var_list().unwrap()[0].id, "missing-only");
+        let mut orphan = info;
+        orphan.id = "legacy-orphan".into();
+        store.state.lock().unwrap().env_vars.push(orphan);
+        assert!(store.delete_env_var("legacy-orphan").is_err());
+        assert_eq!(store.env_var_list().unwrap().len(), 2);
+        assert_eq!(spy.called("delete", &account), 0);
+        assert_eq!(spy.get(&account).unwrap(), "bad\0value");
+    }
+
+    #[test]
+        fn env_vars_atomic_write_failure_preserves_config_and_secret() {
+        let dir = temp_config_dir("env-fail-write");
+        let spy = Arc::new(SpySecrets::default());
+        let store = test_store_with_secrets(dir.clone(), spy.clone());
+        let info = store.save_env_var(None, "ORIGINAL".into(), Some("old".into())).unwrap();
+        let old_bytes = fs::read(dir.join(STATE_FILE)).unwrap();
+        // 将 .tmp 预置为目录：Windows 和 Unix 下 fs::write 均失败，不会替换原配置。
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        fs::create_dir(&tmp).unwrap();
+        assert!(store.save_env_var(Some(info.id.clone()), "CHANGED".into(), Some("new".into())).is_err());
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("ORIGINAL".into(), "old".into())]);
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), old_bytes);
+        assert!(store.delete_env_var(&info.id).is_err());
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("ORIGINAL".into(), "old".into())]);
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), old_bytes);
+        assert!(store.save_env_var(None, "NEW".into(), Some("new".into())).is_err());
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("ORIGINAL".into(), "old".into())]);
+        fs::remove_dir(&tmp).unwrap();
+        let deletes = spy.called("delete", &format!("env:{}", info.id));
+        store.delete_env_var(&info.id).unwrap();
+        assert_eq!(spy.called("delete", &format!("env:{}", info.id)), deletes + 1);
+        // 新建失败不能留下孤儿密钥；恢复可写后落盘只包含已提交列表。
+        store.save_env_var(None, "FIXED".into(), Some("fixed".into())).unwrap();
+        assert_eq!(spy.values.lock().unwrap().len(), 1, "失败的新建和成功删除都必须清理旧密钥");
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("FIXED".into(), "fixed".into())]);
+        let on_disk: AppState = serde_json::from_slice(&fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(on_disk.env_vars, store.env_var_list().unwrap());
+        let live = store.env_var_list().unwrap();
+        let dangling = format!("env:{}", on_disk.env_vars[0].id);
+        assert_eq!(store.secrets.get(&format!("env:{}", info.id)), Err(format!("密钥不存在: env:{}", info.id)));
+        assert_eq!(store.secrets.get(&dangling).unwrap(), "fixed");
+        assert_eq!(live.len(), 1);
+    }
+
+
+    #[test]
+    fn env_vars_secret_errors_are_value_free_and_do_not_leak_writes() {
+        let dir = temp_config_dir("env-fail-secret");
+        let spy = Arc::new(SpySecrets::default());
+        let store = test_store_with_secrets(dir.clone(), spy.clone());
+        let info = store.save_env_var(None, "NAME".into(), Some("old-sensitive".into())).unwrap();
+        let account = format!("env:{}", info.id);
+        let before = fs::read(dir.join(STATE_FILE)).unwrap();
+        spy.fail_next("set", None);
+        let err = store.save_env_var(None, "OTHER".into(), Some("new-sensitive".into())).unwrap_err();
+        assert!(!err.contains("new-sensitive") && !err.contains("old-sensitive"));
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("NAME".into(), "old-sensitive".into())]);
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), before);
+        spy.fail_next("set", None);
+        assert!(store.save_env_var(Some(info.id.clone()), "RENAMED".into(), Some("new-sensitive".into())).is_err());
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("NAME".into(), "old-sensitive".into())]);
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), before);
+        spy.fail_next("delete", Some(&account));
+        assert!(store.delete_env_var(&info.id).is_err());
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("NAME".into(), "old-sensitive".into())]);
+        assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), before);
+        // 存在重复的旧错误元数据时，保存不能假成功，须撤销新密钥。
+        let duplicate = store.save_env_var(None, "TWIN".into(), Some("old-twin".into())).unwrap();
+        let id = duplicate.id.clone();
+        store.state.lock().unwrap().env_vars.push(duplicate);
+        assert!(store.save_env_var(Some(id.clone()), "TWIN_NEW".into(), Some("temporary-sensitive".into())).is_err());
+        assert!(store.env_var_list().unwrap().iter().any(|info| info.id == id && info.name == "TWIN"));
+        assert_eq!(spy.get(&format!("env:{id}")).unwrap(), "old-twin");
+        assert!(store.save_env_var(Some(id.clone()), "TWIN_NEW".into(), None).is_err());
+        assert_eq!(store.env_var_list().unwrap().iter().filter(|info| info.id == id).count(), 2);
+        assert_eq!(spy.get(&format!("env:{id}")).unwrap(), "old-twin");
+        store.state.lock().unwrap().env_vars.retain(|info| info.id != id);
+        spy.fail_next("get", Some(&account));
+        assert!(store.env_vars_for_process().is_err());
+        spy.fail_next("get", Some(&account));
+        assert!(store.save_env_var(Some(info.id.clone()), "RENAMED".into(), Some("new-sensitive".into())).is_err());
+        assert_eq!(store.env_var_list().unwrap(), vec![info.clone()]);
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("NAME".into(), "old-sensitive".into())]);
+        assert!(store.delete_env_var(&account).is_ok(), "不存在的 ID 幂等成功，且不得被解释为 keyring account");
+        assert_eq!(store.env_vars_for_process().unwrap(), vec![("NAME".into(), "old-sensitive".into())]);
+        assert_eq!(spy.called("delete", &account), 1);
+    }
+
+    #[test]
+    fn env_vars_strict_persistence_schema() {
+        let dir = temp_config_dir("env-metadata-schema");
+        let store = test_store(dir.clone());
+        let info = store.save_env_var(None, "PERSISTED".into(), Some("orig".into())).unwrap();
+        let state = fs::read(dir.join(STATE_FILE)).unwrap();
+        assert_eq!(serde_json::from_slice::<AppState>(&state).unwrap().env_vars, vec![info]);
+        let mut value: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        value["envVars"][0]["value"] = serde_json::Value::String("forbidden".into());
+        assert!(serde_json::from_value::<AppState>(value).is_err(), "值与其它未知字段不得被遗忘丢弃");
     }
 }

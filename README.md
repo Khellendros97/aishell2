@@ -27,6 +27,12 @@ npm run tauri build        # 打包安装包
 
 首次启动进入配置页:设置工作区目录、DeepSeek API Key,然后到欢迎页创建项目。
 
+## 本地环境变量
+
+- 在「设置 → 环境变量」管理本地 API Key 等变量；`aishell.json` 只保存 ID 和变量名，值仅存入系统 keyring（`env:<id>`），设置页和 AI 均不可读取已有值。
+- 保存后，新开的本地终端以及 AI 的本地命令、Python 子进程自动获得这些变量；已运行终端不会被写入 `export`，需要新开终端生效。系统管理的 `PATH`、`PYTHONPATH` 优先于同名用户值。
+- AI 系统提示词只包含变量名。缺少变量时使用 `request_env_var` 申请，用户在小密码框中补值并保存；变量值不会进入模型参数、会话、trace 或申请回执。
+
 ## 数据与密钥
 
 - 配置 / 项目 / 会话:`<config_dir>/aishell.json`(原子写入)
@@ -41,13 +47,16 @@ src/               前端(Vite + 原生 TS)
   pages/workbench/ 工作台:core(标签/渲染器总线)、terminal、editor、sftp、ai、sidebar/*
 src-tauri/         Rust 后端
   src/store.rs     AppState 持久化 + keyring 密钥
+  src/env_vars.rs  本地环境变量元数据、keyring 值与 Tauri 命令
   src/term.rs      本地/SSH PTY 管理(portable-pty)
   src/ssh.rs       russh 连接管理(供终端与 SFTP 复用)
   src/sftp.rs      SFTP 列表/上传/下载 + 本地唯一名
   src/fsops.rs     本地文件树 CRUD + OS 文件导入
   src/ai.rs        pi 子进程 RPC 驱动与流式事件桥
+  src/srun.rs      内置 srun-cli 定位、凭据装配与远程包管理执行
 .proto/            已验证的静态交互原型(行为规格,勿动)
 scripts/fetch-pi.sh  拉取 pi sidecar(GitHub Releases 最新版)
+scripts/fetch-srun-cli.mjs  构建期按固定清单校验大小与 SHA-256 并拉取 SRUN CLI（Windows x64 必需，其他平台跳过）
 ```
 
 ## 测试与检查

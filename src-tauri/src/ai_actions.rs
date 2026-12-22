@@ -1018,8 +1018,21 @@ impl AiActions {
             .kill_on_drop(true)
             // 强制 UTF-8 模式：Windows 默认 GBK 会让 print 中文/读 UTF-8 文件乱码
             .env("PYTHONUTF8", "1");
+        let user_env_vars = self.store.env_vars_for_process()?;
+        for (name, value) in &user_env_vars {
+            cmd.env(name, value);
+        }
+        let user_pythonpath: Option<std::ffi::OsString> = user_env_vars
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PYTHONPATH"))
+            .map(|(_, v)| std::ffi::OsString::from(v.as_str()));
         if let Some(dir) = crate::pysdk::pysdk_dir() {
-            cmd.env("PYTHONPATH", &dir);
+            let merged = merge_sdk_pythonpath(
+                &dir,
+                user_pythonpath.as_deref(),
+                std::env::var_os("PYTHONPATH").as_deref(),
+            );
+            cmd.env("PYTHONPATH", merged);
         }
         for (k, v) in sdk_env {
             cmd.env(k, v);
@@ -1948,6 +1961,9 @@ impl AiActions {
     ) -> Result<CommandResult, String> {
         let shell = crate::term::find_shell().ok_or_else(crate::term::shell_missing_msg)?;
         let mut cmd = tokio::process::Command::new(&shell);
+        for (name, value) in self.store.env_vars_for_process()? {
+            cmd.env(name, value);
+        }
         cmd.args(["--login", "-c", command])
             .current_dir(root)
             .kill_on_drop(true);
@@ -1998,6 +2014,26 @@ impl AiActions {
     }
 }
 
+/// 组装注入 Python 子进程的 PYTHONPATH：SDK 目录在最前保证内置 aishell 包优先，
+/// 其后拼接已有 PYTHONPATH（进程级，及允许透传的用户级 PYTHONPATH）并按平台分隔符连接、去重。
+fn merge_sdk_pythonpath(
+    sdk_dir: &Path,
+    user_pythonpath: Option<&std::ffi::OsStr>,
+    process_pythonpath: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = vec![sdk_dir.to_path_buf()];
+    for raw in [user_pythonpath, process_pythonpath].into_iter().flatten() {
+        if raw.is_empty() {
+            continue;
+        }
+        for p in std::env::split_paths(raw) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| sdk_dir.as_os_str().to_os_string())
+}
 /// 词法归一：折叠 `.` 与 `..`（不触碰磁盘，纯路径计算）。
 /// pub(crate)：mcp.rs 传输目录边界校验复用。
 pub(crate) fn normalize_path(p: &Path) -> PathBuf {
@@ -3360,5 +3396,15 @@ mod tests {
             .is_err());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn merge_sdk_pythonpath_prioritizes_sdk_and_keeps_existing() {
+        let sdk = std::path::PathBuf::from("/app/Contents/Resources/resources/pysdk");
+        let user = std::env::join_paths([std::path::PathBuf::from("/user/lib")]).unwrap();
+        let existing = std::env::join_paths([std::path::PathBuf::from("/other/lib"), sdk.clone()]).unwrap();
+        let merged = merge_sdk_pythonpath(&sdk, Some(user.as_os_str()), Some(existing.as_os_str()));
+        let parts: Vec<std::path::PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(parts, vec![sdk, std::path::PathBuf::from("/user/lib"), std::path::PathBuf::from("/other/lib")]);
     }
 }

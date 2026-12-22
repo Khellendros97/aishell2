@@ -17,7 +17,7 @@ use std::os::windows::process::CommandExt; // creation_flags：探测不闪控�
 /// Windows 顺序：env AISHELL_PYTHON → %LOCALAPPDATA%\Programs\Python\Python3*\（取最高版本）
 /// → %PROGRAMFILES%\Python3*\ → 捆绑 python-embed（resources/python-embed，免安装兜底，
 /// 版本随构建锁定，不做 --version 实测）→ where.exe python（排除 WindowsApps 商店占位 stub，
-/// 并执行 --version 实测）。macOS/Linux：env AISHELL_PYTHON → 常见安装路径 → PATH 上的 python3。
+/// 并执行 --version 实测）。macOS/Linux：env AISHELL_PYTHON → Homebrew（/opt/homebrew、/usr/local）→ /usr/bin/python3 → PATH（均 --version 实测）。
 /// pub(crate)：ai_actions 的 py 工具每次执行前调用（结果不缓存，保证新装的解释器立即可用）。
 #[cfg(windows)]
 pub(crate) fn find_python() -> Option<PathBuf> {
@@ -121,13 +121,15 @@ fn latest_in_python_dir(dir: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// 实测候选解释器：<path> --version 退出码成功且输出形如 "Python 3.x.y"。
-#[cfg(windows)]
+/// macOS/Linux 同样实测，过滤 /usr/bin/python3 等未安装 Xcode CLT 时的占位 stub。
 fn verify_python(path: &std::path::Path) -> bool {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    match out {
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match cmd.output() {
         Ok(o) => {
             o.status.success() && String::from_utf8_lossy(&o.stdout).trim().starts_with("Python 3.")
         }
