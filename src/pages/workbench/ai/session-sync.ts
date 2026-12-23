@@ -7,5 +7,6 @@ import type { ChatSession } from '../../../types';
 export function reconcileSessionSnapshot(current: ChatSession, persisted: ChatSession, adoptMessages: boolean): void {
   current.title = persisted.title;
   current.autoTitleTriggered = persisted.autoTitleTriggered === true;
+  current.pinned = persisted.pinned === true;
   if (adoptMessages) current.messages = persisted.messages;
 }

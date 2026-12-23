@@ -1080,6 +1080,9 @@ pub struct ChatSession {
     /// 会话已归档（归档后不出现在前端会话列表，数据仍保留，后续可支持取消归档）。
     #[serde(default)]
     pub archived: bool,
+    /// 会话已置顶（pin）：在会话管理中切换，快捷下拉优先展示；旧配置无此字段按未置顶。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// AI 分离窗口（label = `ai-detach`，见 ai_window.rs）最近一次的窗口几何（物理像素）。
@@ -3288,12 +3291,15 @@ impl Store {
                     }
                     // 归档标记只由后端 set_session_archived 推进，前端残留快照不可冲掉。
                     session.archived = slot.archived;
+                    // 置顶标记只由后端 set_session_meta 推进，前端残留快照不可冲掉。
+                    session.pinned = slot.pinned;
                     *slot = session;
                 }
                 None => {
                     // 新会话同样从未领取开始，普通前端 upsert 不可直接置位。
                     session.auto_title_triggered = false;
                     session.archived = false;
+                    session.pinned = false;
                     list.push(session);
                 }
             }
@@ -3378,6 +3384,58 @@ impl Store {
             }
             session.archived = archived;
             Ok(true)
+        })
+    }
+
+    /// 原子设置会话置顶标记与/或手动标题（会话管理面板用）。
+    /// 手动命名会把 auto_title_triggered 置 true，避免后续首条消息自动标题覆盖用户命名；
+    /// 会话尚未落盘时先落一条最小元数据记录，后续 session_upsert 合并消息时保留置顶与标题。
+    pub(crate) fn set_session_meta(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        pinned: Option<bool>,
+        title: Option<String>,
+    ) -> Result<ChatSession, String> {
+        if project_id.trim().is_empty() || session_id.trim().is_empty() {
+            return Err("项目或会话标识为空，无法修改会话信息".to_string());
+        }
+        let clean_title = match title {
+            Some(raw) => {
+                let t = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if t.is_empty() {
+                    return Err("会话名称不能为空".to_string());
+                }
+                if t.chars().count() > 80 {
+                    return Err("会话名称最长 80 个字符".to_string());
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        self.with_state(|s| {
+            let list = s.sessions.entry(project_id.to_string()).or_default();
+            if let Some(slot) = list.iter_mut().find(|item| item.id == session_id) {
+                if let Some(p) = pinned {
+                    slot.pinned = p;
+                }
+                if let Some(t) = clean_title.clone() {
+                    slot.title = t;
+                    slot.auto_title_triggered = true;
+                }
+                return Ok(slot.clone());
+            }
+            let has_manual_title = clean_title.is_some();
+            let created = ChatSession {
+                id: session_id.to_string(),
+                title: clean_title.unwrap_or_else(|| "新会话".to_string()),
+                messages: vec![],
+                auto_title_triggered: has_manual_title,
+                archived: false,
+                pinned: pinned.unwrap_or(false),
+            };
+            list.push(created.clone());
+            Ok(created)
         })
     }
 
@@ -4075,6 +4133,42 @@ pub async fn session_upsert(
     store.session_upsert(&project_id, session)
 }
 
+/// 会话元数据变更广播（主窗口与分离 AI 窗口同步标题/置顶，不含消息正文）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMetaEvent {
+    pub project_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub auto_title_triggered: bool,
+}
+
+/// 会话管理面板修改置顶/名称；写盘后广播 ai:session-meta 供各窗口内存同步（不回写快照防回声）。
+#[tauri::command]
+pub async fn session_set_meta(
+    app: tauri::AppHandle,
+    store: State<'_, Arc<Store>>,
+    project_id: String,
+    session_id: String,
+    pinned: Option<bool>,
+    title: Option<String>,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    let updated = store.set_session_meta(&project_id, &session_id, pinned, title)?;
+    let _ = app.emit(
+        "ai:session-meta",
+        SessionMetaEvent {
+            project_id,
+            session_id,
+            title: updated.title,
+            pinned: updated.pinned,
+            auto_title_triggered: updated.auto_title_triggered,
+        },
+    );
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn set_server_locked(
     store: State<'_, Arc<Store>>,
@@ -4379,6 +4473,7 @@ mod tests {
                         title: "会话一".to_string(),
                         auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                         messages: vec![ChatMsg {
                             role: "user".to_string(),
                             content: "看看日志".to_string(),
@@ -6934,6 +7029,70 @@ mod tests {
     }
 
     #[test]
+    fn session_meta_pin_and_manual_title_survive_frontend_upsert() {
+        let dir = temp_config_dir("session-meta-pin-title");
+        let store = test_store(dir);
+        store
+            .session_upsert(
+                "proj-meta",
+                ChatSession {
+                    id: "sess-meta".to_string(),
+                    title: "新会话".to_string(),
+                    messages: vec![],
+                    auto_title_triggered: false,
+                    archived: false,
+                    pinned: false,
+                },
+            )
+            .unwrap();
+
+        let renamed = store
+            .set_session_meta(
+                "proj-meta",
+                "sess-meta",
+                Some(true),
+                Some("  发布   窗口核对  ".to_string()),
+            )
+            .unwrap();
+        assert_eq!(renamed.title, "发布 窗口核对");
+        assert!(renamed.pinned);
+        assert!(renamed.auto_title_triggered);
+
+        // 旧前端快照（pinned=false、auto=false、旧标题）upsert 不冲掉置顶与手动标题
+        store
+            .session_upsert(
+                "proj-meta",
+                ChatSession {
+                    id: "sess-meta".to_string(),
+                    title: "旧标题".to_string(),
+                    messages: vec![test_chat_msg("user", "后续消息")],
+                    auto_title_triggered: false,
+                    archived: false,
+                    pinned: false,
+                },
+            )
+            .unwrap();
+        let saved = store.sessions_get("proj-meta").unwrap().pop().unwrap();
+        assert_eq!(saved.title, "发布 窗口核对");
+        assert!(saved.pinned);
+        assert!(saved.auto_title_triggered);
+        assert_eq!(saved.messages.len(), 1);
+
+        assert!(store
+            .set_session_meta("proj-meta", "sess-meta", None, Some("   ".to_string()))
+            .is_err());
+        assert!(store
+            .set_session_meta("proj-meta", "sess-meta", None, Some("长".repeat(81)))
+            .is_err());
+        assert_eq!(
+            store
+                .try_claim_session_title("proj-meta", "sess-meta", "后续消息")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn session_title_claim_allows_completed_assistant_message_and_is_once() {
         let dir = temp_config_dir("session-title-claim");
         let store = test_store(dir);
@@ -6949,6 +7108,7 @@ mod tests {
                     ],
                     auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                 },
             )
             .unwrap();
@@ -6980,6 +7140,7 @@ mod tests {
                     messages: vec![test_chat_msg("assistant", "先有回复")],
                     auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                 },
             )
             .unwrap();
@@ -7001,6 +7162,7 @@ mod tests {
             messages: vec![test_chat_msg("user", "请检查部署状态")],
             auto_title_triggered: false,
             archived: false,
+            pinned: false,
         };
         store.session_upsert("proj-title", first).unwrap();
         assert_eq!(
@@ -7022,6 +7184,7 @@ mod tests {
                     ],
                     auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                 },
             )
             .unwrap();
@@ -7043,6 +7206,7 @@ mod tests {
                     messages: vec![test_chat_msg("user", "第一条")],
                     auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                 },
             )
             .unwrap();
@@ -7079,6 +7243,7 @@ mod tests {
             messages: vec![test_chat_msg("user", "hi")],
             auto_title_triggered: false,
             archived: false,
+            pinned: false,
         };
         store.session_upsert("proj-arch", sess()).unwrap();
         assert!(store
@@ -7128,6 +7293,7 @@ mod tests {
             messages: vec![],
             auto_title_triggered: false,
             archived: false,
+            pinned: false,
         };
         store.session_upsert("proj-x", sess.clone()).unwrap();
         // 同 id 更新不重复插入
@@ -7188,6 +7354,7 @@ mod tests {
             title: "T".to_string(),
             auto_title_triggered: false,
             archived: false,
+            pinned: false,
             messages: vec![
                 msg(r#"db_password="hunter2""#),
                 ChatMsg {
@@ -7852,6 +8019,7 @@ mod tests {
             messages: vec![test_chat_msg("user", "只读探查")],
             auto_title_triggered: false,
             archived: false,
+            pinned: false,
         };
         store
             .session_upsert(TASK_PROJECT_ID, session.clone())

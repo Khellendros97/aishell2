@@ -97,6 +97,7 @@ import { openAiEnvRequestModal } from './AiEnvRequest';
 import { openArchiveModal } from './ArchiveModal';
 import { openNote } from '../tabs/NoteTab';
 import { DB_DEFAULT_PORTS, DB_KIND_LABEL } from '../db';
+import { sessionSetMeta, onAiSessionMeta, type AiSessionMetaEvent } from '../../../api';
 import { reconcileSessionSnapshot } from './session-sync';
 import { filterReplayable, fromWirePending, maxPendingSeq, toWirePending } from './live-turn';
 import { buildToolDetailItems, collectToolSummary, formatToolSummaryText } from './tool-summary';
@@ -104,6 +105,7 @@ import { buildToolDetailItems, collectToolSummary, formatToolSummaryText } from 
 /* ---------- 面板样式（原型 workbench-ai.js 注入的样式 + 错误气泡红边） ---------- */
 const STYLE = `
 #ai-session-bar {
+  position: relative;
   height: 40px; flex: none; display: flex; align-items: center; gap: 6px;
   padding: 0 8px; border-bottom: 1px solid var(--border);
 }
@@ -125,6 +127,35 @@ const STYLE = `
 .ai-session-loading .ic { width: 13px; height: 13px; animation: ai-session-spin .8s linear infinite; }
 @keyframes ai-session-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .ai-session-loading .ic { animation-duration: 1.8s; } }
+
+#ai-session-manage[aria-expanded="true"] { color: var(--accent-hover); background: var(--bg-3); }
+.ai-session-pin-tag { flex: none; display: inline-flex; color: var(--accent-hover); }
+.ai-session-pin-tag .ic { width: 12px; height: 12px; }
+.ai-session-menu-more { width: 100%; display: flex; align-items: center; justify-content: center; gap: 5px; margin-top: 4px; padding: 6px 8px 4px; border: 0; border-top: 1px solid var(--border); background: transparent; color: var(--text-1); font-size: 11.5px; cursor: pointer; }
+.ai-session-menu-more:hover { color: var(--accent-hover); background: var(--bg-3); }
+.ai-session-menu-more .ic { width: 12px; height: 12px; }
+#ai-session-manage-panel { position: absolute; z-index: 30; left: 8px; right: 8px; top: calc(100% + 4px); max-height: min(440px, 72vh); display: flex; flex-direction: column; background: var(--bg-1); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,.32); overflow: hidden; }
+#ai-session-manage-panel[hidden] { display: none; }
+.ai-manage-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--border); flex: none; }
+.ai-manage-title { font-size: 12.5px; font-weight: 600; color: var(--text-0); }
+.ai-manage-search-wrap { padding: 6px 10px; border-bottom: 1px solid var(--border); flex: none; }
+#ai-session-manage-search { width: 100%; height: 26px; font-size: 12px; padding: 0 8px; box-sizing: border-box; }
+.ai-manage-list { overflow-y: auto; padding: 4px; flex: 1; min-height: 0; }
+.ai-manage-group { padding: 5px 8px 3px; font-size: 11px; color: var(--text-2); }
+.ai-manage-row { display: flex; align-items: center; gap: 3px; padding: 2px 4px 2px 6px; border-radius: 5px; }
+.ai-manage-row:hover { background: var(--bg-3); }
+.ai-manage-row.is-active { background: var(--accent-dim); }
+.ai-manage-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--text-0); text-align: left; padding: 4px 2px; cursor: pointer; font-size: 12px; }
+.ai-manage-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-manage-act { flex: none; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: transparent; color: var(--text-2); cursor: pointer; padding: 0; }
+.ai-manage-act:hover:not(:disabled) { background: var(--bg-1); color: var(--text-0); }
+.ai-manage-act.is-pinned { color: var(--accent-hover); }
+.ai-manage-act.is-pinned .ic { fill: currentColor; }
+.ai-manage-act:disabled { opacity: .4; cursor: not-allowed; }
+.ai-manage-act .ic { width: 13px; height: 13px; }
+.ai-manage-empty { padding: 18px 10px; text-align: center; font-size: 12px; color: var(--text-2); }
+.ai-session-rename-input { width: 100%; height: 24px; font-size: 12px; padding: 1px 6px; box-sizing: border-box; flex: 1; }
+
 /* 思考强度快捷入口（输入区上方一行） */
 #ai-effort-bar {
   display: flex; align-items: center; gap: 6px;
@@ -723,6 +754,7 @@ function cloneChatSession(s: ChatSession): ChatSession {
     id: s.id,
     title: s.title,
     autoTitleTriggered: s.autoTitleTriggered === true,
+    pinned: s.pinned === true,
     messages: s.messages.map((m) => ({
       role: m.role,
       content: m.content,
@@ -922,6 +954,11 @@ let workareaChipEl: HTMLElement | null = null;
 let activeSessionId = '';
 let unmounted = false;
 let sessionMenuOpen = false;
+let sessionManageOpen = false;
+/** 正在内联重命名的会话 id；非空时列表局部刷新跳过重建以免输入框被替换 */
+let renamingSessionId: string | null = null;
+/** 会话管理面板搜索关键字 */
+let sessionManageQuery = '';
 let offSessionOutside: (() => void) | null = null;
 /** AI 面板根容器（Ctrl+C 键盘策略监听用，卸载时移除） */
 let panelRoot: HTMLElement | null = null;
@@ -929,6 +966,8 @@ let stagingNotice: HTMLButtonElement;
 let offStagingChanged: (() => void) | null = null;
 /** 全局标题事件只注册一次；发送前 await，避免首条命令先于 listener 发出。 */
 let sessionTitleListenerPromise: Promise<void> | null = null;
+/** 会话元数据（标题/置顶）跨窗口事件只注册一次，与标题事件同一生命周期。 */
+let sessionMetaListenerPromise: Promise<void> | null = null;
 /** listener 早于项目/会话加载完成时暂存事件，loadSessions 合并后回放。 */
 const pendingSessionTitleEvents = new Map<string, AiSessionTitleEvent[]>();
 /** store activeId 变化订阅（原 bus 'tab-activated'，清理时退订） */
@@ -962,6 +1001,9 @@ let toolSeq = 0;
 let chat: HTMLElement;
 let sessionSelect: HTMLButtonElement;
 let sessionMenu: HTMLElement;
+let sessionManageBtn: HTMLButtonElement;
+let sessionManagePanel: HTMLElement;
+let sessionManageList: HTMLElement;
 let newSessionBtn: HTMLButtonElement;
 /** contenteditable 输入区（引用 tag 以原子 chip 内嵌其中，可穿插文字） */
 let input: HTMLDivElement;
@@ -1172,6 +1214,7 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
 
   container.innerHTML = `
     <div id="ai-session-bar">
+      <button id="ai-session-manage" class="icon-btn" type="button" title="会话管理（置顶/重命名/归档）" aria-label="会话管理" aria-expanded="false">${icon('list')}</button>
       <div id="ai-session-picker">
         <button id="ai-session-select" class="select" type="button" aria-haspopup="listbox" aria-expanded="false" title="切换会话">
           <span class="ai-session-current">加载会话中…</span>${icon('chevronDown')}
@@ -1179,6 +1222,16 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
         <div id="ai-session-menu" role="listbox" aria-label="AI 会话列表" hidden></div>
       </div>
       <button id="ai-new-session" class="icon-btn" type="button" title="新建会话">${icon('plus')}</button>${detachBtnHtml}
+      <div id="ai-session-manage-panel" role="dialog" aria-label="会话管理" hidden>
+        <div class="ai-manage-head">
+          <span class="ai-manage-title">会话管理</span>
+          <button id="ai-session-manage-close" class="icon-btn" type="button" title="关闭会话管理" aria-label="关闭会话管理">${icon('x')}</button>
+        </div>
+        <div class="ai-manage-search-wrap">
+          <input id="ai-session-manage-search" class="input" type="text" placeholder="搜索会话名称…" spellcheck="false" autocomplete="off" />
+        </div>
+        <div id="ai-session-manage-list" class="ai-manage-list"></div>
+      </div>
     </div>
     <div id="ai-chat"></div>
     <button id="ai-staging-notice" type="button">
@@ -1217,6 +1270,12 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
   chat = el('chat');
   sessionSelect = el('session-select') as HTMLButtonElement;
   sessionMenu = el('session-menu');
+  sessionManageBtn = el('session-manage') as HTMLButtonElement;
+  sessionManagePanel = el('session-manage-panel');
+  sessionManageList = el('session-manage-list');
+  sessionManageOpen = false;
+  renamingSessionId = null;
+  sessionManageQuery = '';
   newSessionBtn = el('new-session') as HTMLButtonElement;
   input = el('input') as HTMLDivElement;
   inputBox = el('input-box') as HTMLDivElement;
@@ -1258,6 +1317,7 @@ export function mountAiPanel(container: HTMLElement, options: AiPanelOptions = {
   }
   /* 标题事件是全局单例订阅；先启动注册，send 首条消息时再 await 同一个 Promise。 */
   void ensureSessionTitleListener().catch(() => { /* 发送流程仍可继续，标题命令失败不阻塞 ai_chat */ });
+  void ensureSessionMetaListener().catch(() => { /* 订阅失败不影响本窗口内修改 */ });
 
   // pi 运行时诊断输出到控制台（F12 可查），便于排查安装版「pi 运行时不存在」
   void aiDebugInfo().then((info) => console.log('[AI] pi 运行时诊断:\n' + info));
@@ -1328,6 +1388,28 @@ function replayPendingSessionTitleEvents(ctx: ProjectContext): void {
   }
 }
 
+function ensureSessionMetaListener(): Promise<void> {
+  if (!sessionMetaListenerPromise) {
+    sessionMetaListenerPromise = onAiSessionMeta((ev) => handleSessionMetaEvent(ev)).then(() => undefined).catch((err) => {
+      sessionMetaListenerPromise = null;
+      console.error('[AI] 会话元数据事件订阅失败:', err);
+      throw err;
+    });
+  }
+  return sessionMetaListenerPromise;
+}
+
+/** 同步另一窗口的置顶/手动标题变更：只更新内存并刷新会话栏，不回写快照避免事件回声。 */
+function handleSessionMetaEvent(ev: AiSessionMetaEvent): void {
+  const ctx = projectContexts.get(ev.projectId);
+  const s = ctx?.sessions.get(ev.sessionId);
+  if (!ctx || !s) return;
+  s.title = ev.title;
+  s.pinned = ev.pinned === true;
+  s.autoTitleTriggered = ev.autoTitleTriggered === true;
+  if (viewContext === ctx && !unmounted) renderSessionBar();
+}
+
 function cleanup(handle: ReturnType<typeof createAiHandle>): void {
   if (unmounted) return;
   unmounted = true;
@@ -1348,6 +1430,7 @@ function cleanup(handle: ReturnType<typeof createAiHandle>): void {
   }
   if (offSelectionChange) { offSelectionChange(); offSelectionChange = null; }
   closeSessionMenu();
+  closeSessionManage();
   if (offSessionOutside) { offSessionOutside(); offSessionOutside = null; }
   if (offStagingChanged) { offStagingChanged(); offStagingChanged = null; }
   if (offTabActivated) { offTabActivated(); offTabActivated = null; }
@@ -2660,19 +2743,52 @@ function persistSession(s: ChatSession, ctx: ProjectContext | null = eventContex
   return enqueueSessionSnapshot(target, cloneChatSession(s));
 }
 
+function sessionLastActivity(s: ChatSession): number {
+  for (let i = s.messages.length - 1; i >= 0; i--) {
+    const ts = s.messages[i]?.ts;
+    if (ts) return ts;
+  }
+  return 0;
+}
+
+/** 会话按最近活跃排序：最后一条带时间戳的消息倒序；无消息会话退回插入序（后建在前）。 */
+function sortSessionsByRecency(list: ChatSession[]): ChatSession[] {
+  const order = new Map<string, number>();
+  let idx = 0;
+  sessions.forEach((s) => { order.set(s.id, idx++); });
+  return [...list].sort((a, b) => {
+    const diff = sessionLastActivity(b) - sessionLastActivity(a);
+    return diff !== 0 ? diff : (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0);
+  });
+}
+
+/** 快捷下拉只显示：当前会话 + 全部置顶会话 + 未置顶里最近 5 个会话（去重，当前会话在最前）。 */
+function quickSessionList(): ChatSession[] {
+  const out: ChatSession[] = [];
+  const seen = new Set<string>();
+  const push = (s: ChatSession | undefined): void => {
+    if (s && !seen.has(s.id)) { seen.add(s.id); out.push(s); }
+  };
+  push(sessions.get(activeSessionId));
+  sortSessionsByRecency([...sessions.values()].filter((s) => s.pinned === true)).forEach(push);
+  sortSessionsByRecency([...sessions.values()].filter((s) => s.pinned !== true)).slice(0, 5).forEach(push);
+  return out;
+}
+
 function renderSessionBar(): void {
   const current = sessions.get(activeSessionId);
   const label = sessionSelect.querySelector('.ai-session-current');
   if (label) label.textContent = current?.title ?? (sessions.size ? '选择会话' : '加载会话中…');
   sessionMenu.innerHTML = '';
-  sessions.forEach((s) => {
+  for (const s of quickSessionList()) {
     const option = document.createElement('button');
     option.type = 'button';
     option.className = 'ai-session-option';
     option.dataset.sessionId = s.id;
     option.setAttribute('role', 'option');
     option.setAttribute('aria-current', String(s.id === activeSessionId));
-    option.innerHTML = `<span class="ai-session-title">${escapeHtml(s.title)}</span>`;
+    const pinTag = s.pinned ? `<span class="ai-session-pin-tag" title="已置顶">${icon('pin')}</span>` : '';
+    option.innerHTML = `${pinTag}<span class="ai-session-title">${escapeHtml(s.title)}</span>`;
     if (isGenerating(s.id)) {
       const loading = document.createElement('span');
       loading.className = 'ai-session-loading';
@@ -2682,8 +2798,153 @@ function renderSessionBar(): void {
       option.appendChild(loading);
     }
     sessionMenu.appendChild(option);
-  });
+  }
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'ai-session-menu-more';
+  moreBtn.dataset.openSessionManage = '1';
+  moreBtn.innerHTML = `${icon('list')}<span>会话管理（全部会话、置顶、重命名）…</span>`;
+  sessionMenu.appendChild(moreBtn);
   sessionSelect.setAttribute('aria-expanded', String(sessionMenuOpen));
+  renderSessionManageList();
+}
+
+/** 渲染会话管理面板列表：支持关键字过滤、置顶分组、行内重命名、pin 与归档。 */
+function renderSessionManageList(): void {
+  if (!sessionManageOpen || !sessionManageList) return;
+  /* 行内重命名期间不重建列表，避免后台消息定稿刷新会话栏时清掉正在输入的文本 */
+  if (renamingSessionId !== null && sessionManageList.querySelector('.ai-session-rename-input')) return;
+  sessionManageList.innerHTML = '';
+  const q = sessionManageQuery.trim().toLowerCase();
+  const all = sortSessionsByRecency([...sessions.values()].filter((s) => !q || s.title.toLowerCase().includes(q)));
+  const pinned = all.filter((s) => s.pinned === true);
+  const unpinned = all.filter((s) => s.pinned !== true);
+
+  const appendGroup = (title: string): void => {
+    const head = document.createElement('div');
+    head.className = 'ai-manage-group';
+    head.textContent = title;
+    sessionManageList.appendChild(head);
+  };
+  const appendRow = (s: ChatSession): void => {
+    const row = document.createElement('div');
+    row.className = `ai-manage-row${s.id === activeSessionId ? ' is-active' : ''}`;
+    row.dataset.manageSid = s.id;
+    if (renamingSessionId === s.id) {
+      const inputEl = document.createElement('input');
+      inputEl.type = 'text';
+      inputEl.className = 'input ai-session-rename-input';
+      inputEl.value = s.title;
+      inputEl.maxLength = 80;
+      inputEl.spellcheck = false;
+      inputEl.dataset.renameInput = s.id;
+      row.appendChild(inputEl);
+      sessionManageList.appendChild(row);
+      inputEl.focus();
+      inputEl.select();
+      return;
+    }
+    const generating = isGenerating(s.id);
+    row.innerHTML = `
+      <button type="button" class="ai-manage-main" data-manage-open="${escapeHtml(s.id)}" title="切换到该会话">
+        <span class="ai-manage-name">${escapeHtml(s.title)}</span>
+        ${generating ? `<span class="ai-session-loading" role="status" aria-label="生成中">${icon('loader')}</span>` : ''}
+      </button>
+      <button type="button" class="ai-manage-act${s.pinned ? ' is-pinned' : ''}" data-manage-act="pin" title="${s.pinned ? '取消置顶' : '置顶会话'}" aria-label="${s.pinned ? '取消置顶' : '置顶会话'}">${icon('pin')}</button>
+      <button type="button" class="ai-manage-act" data-manage-act="rename" title="重命名" aria-label="重命名">${icon('pencil')}</button>
+      <button type="button" class="ai-manage-act" data-manage-act="archive" title="${generating ? '会话正在生成中，请先停止或等待完成' : '归档会话'}" aria-label="归档会话"${generating ? ' disabled' : ''}>${icon('archive')}</button>`;
+    sessionManageList.appendChild(row);
+  };
+
+  if (!all.length) {
+    sessionManageList.innerHTML = `<div class="ai-manage-empty">${q ? '没有匹配的会话' : '暂无会话'}</div>`;
+    return;
+  }
+  if (pinned.length) {
+    appendGroup(`置顶（${pinned.length}）`);
+    pinned.forEach(appendRow);
+  }
+  if (unpinned.length) {
+    if (pinned.length) appendGroup('全部会话');
+    unpinned.forEach(appendRow);
+  }
+}
+
+function finishRenameSession(sid: string, commit: boolean, inputEl: HTMLInputElement): void {
+  if (renamingSessionId !== sid) return;
+  renamingSessionId = null;
+  const ctx = viewContext;
+  const s = sessions.get(sid);
+  const nextTitle = inputEl.value.replace(/\s+/g, ' ').trim();
+  if (!commit || !ctx || !s) {
+    renderSessionManageList();
+    return;
+  }
+  if (!nextTitle) {
+    toast('会话名称不能为空', 'error');
+    renderSessionManageList();
+    return;
+  }
+  if (nextTitle === s.title) {
+    renderSessionManageList();
+    return;
+  }
+  if ([...nextTitle].length > 80) {
+    toast('会话名称最长 80 个字符', 'error');
+    renderSessionManageList();
+    return;
+  }
+  const prevTitle = s.title;
+  const prevAuto = s.autoTitleTriggered;
+  /* 手动命名置 autoTitleTriggered=true，避免后续首条消息自动标题覆盖；后端同样保护 */
+  s.title = nextTitle;
+  s.autoTitleTriggered = true;
+  renderSessionBar();
+  sessionSetMeta(ctx.project.id, sid, { title: nextTitle }).catch((err) => {
+    if (sessions.get(sid) === s) {
+      s.title = prevTitle;
+      s.autoTitleTriggered = prevAuto;
+      renderSessionBar();
+    }
+    toast(`重命名失败：${String(err)}`, 'error');
+  });
+}
+
+function toggleSessionPin(sid: string): void {
+  const ctx = viewContext;
+  const s = sessions.get(sid);
+  if (!ctx || !s) return;
+  const prev = s.pinned === true;
+  s.pinned = !prev;
+  renderSessionBar();
+  sessionSetMeta(ctx.project.id, sid, { pinned: !prev }).catch((err) => {
+    if (sessions.get(sid) === s) {
+      s.pinned = prev;
+      renderSessionBar();
+    }
+    toast(`置顶设置失败：${String(err)}`, 'error');
+  });
+}
+
+function closeSessionManage(): void {
+  sessionManageOpen = false;
+  renamingSessionId = null;
+  if (sessionManagePanel) sessionManagePanel.hidden = true;
+  if (sessionManageBtn) sessionManageBtn.setAttribute('aria-expanded', 'false');
+}
+
+function openSessionManage(): void {
+  if (!sessionManagePanel || !sessionManageBtn) return;
+  closeSessionMenu();
+  sessionManageOpen = true;
+  sessionManagePanel.hidden = false;
+  sessionManageBtn.setAttribute('aria-expanded', 'true');
+  renderSessionManageList();
+}
+
+function toggleSessionManage(): void {
+  if (sessionManageOpen) closeSessionManage();
+  else openSessionManage();
 }
 
 function closeSessionMenu(): void {
@@ -2694,6 +2955,7 @@ function closeSessionMenu(): void {
 
 function toggleSessionMenu(): void {
   sessionMenuOpen = !sessionMenuOpen;
+  if (sessionMenuOpen) closeSessionManage();
   sessionMenu.hidden = !sessionMenuOpen;
   sessionSelect.setAttribute('aria-expanded', String(sessionMenuOpen));
   if (sessionMenuOpen) {
@@ -5595,13 +5857,21 @@ function onPanelKeydown(e: KeyboardEvent): void {
 }
 
 function onSessionOutside(e: MouseEvent): void {
-  if (!sessionMenuOpen) return;
   const target = e.target as Node;
-  if (!sessionSelect.contains(target) && !sessionMenu.contains(target)) closeSessionMenu();
+  if (sessionMenuOpen && !sessionSelect.contains(target) && !sessionMenu.contains(target)) closeSessionMenu();
+  if (sessionManageOpen && !(e.target instanceof Element && e.target.closest('.modal-mask'))
+      && !sessionManagePanel.contains(target) && !sessionManageBtn.contains(target)) {
+    closeSessionManage();
+  }
 }
 
 function onSessionDocumentKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape' && sessionMenuOpen) {
+  if (e.key !== 'Escape' || document.querySelector('.modal-mask')) return;
+  if (renamingSessionId !== null) return;
+  if (sessionManageOpen) {
+    closeSessionManage();
+    sessionManageBtn?.focus();
+  } else if (sessionMenuOpen) {
     closeSessionMenu();
     sessionSelect.focus();
   }
@@ -5667,7 +5937,9 @@ function bindEvents(): void {
     }
   };
   sessionMenu.addEventListener('click', (e) => {
-    const option = (e.target as HTMLElement).closest('[data-session-id]') as HTMLElement | null;
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-open-session-manage]')) { openSessionManage(); return; }
+    const option = target.closest('[data-session-id]') as HTMLElement | null;
     if (option?.dataset.sessionId) selectSession(option.dataset.sessionId);
   });
   sessionMenu.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -5679,6 +5951,57 @@ function bindEvents(): void {
     else if (e.key === 'ArrowUp' && options.length) { e.preventDefault(); options[(index - 1 + options.length) % options.length].focus(); }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectSession(option.dataset.sessionId ?? ''); }
     else if (e.key === 'Escape') { e.preventDefault(); closeSessionMenu(); sessionSelect.focus(); }
+  });
+  sessionManageBtn.onclick = () => { toggleSessionManage(); };
+  const manageCloseBtn = sessionManagePanel.querySelector<HTMLButtonElement>('#ai-session-manage-close');
+  if (manageCloseBtn) {
+    manageCloseBtn.onclick = () => { closeSessionManage(); sessionManageBtn.focus(); };
+  }
+  const manageSearchInput = sessionManagePanel.querySelector<HTMLInputElement>('#ai-session-manage-search');
+  if (manageSearchInput) {
+    manageSearchInput.addEventListener('input', () => {
+      sessionManageQuery = manageSearchInput.value;
+      renamingSessionId = null;
+      renderSessionManageList();
+    });
+  }
+  sessionManageList.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement;
+    const sidEl = target.closest('[data-manage-sid]') as HTMLElement | null;
+    const sid = sidEl?.dataset.manageSid ?? '';
+    if (!sid) return;
+    const actBtn = target.closest('[data-manage-act]') as HTMLButtonElement | null;
+    if (actBtn) {
+      if (actBtn.disabled) return;
+      if (actBtn.dataset.manageAct === 'pin') toggleSessionPin(sid);
+      else if (actBtn.dataset.manageAct === 'rename') {
+        renamingSessionId = sid;
+        renderSessionManageList();
+      } else if (actBtn.dataset.manageAct === 'archive') {
+        const pid = viewContext?.project.id;
+        if (pid) archiveSession(pid, sid);
+      }
+      return;
+    }
+    const openBtn = target.closest('[data-manage-open]') as HTMLElement | null;
+    if (openBtn) {
+      closeSessionManage();
+      selectSession(sid);
+    }
+  });
+  sessionManageList.addEventListener('keydown', (e: KeyboardEvent) => {
+    const inputEl = (e.target as HTMLElement).closest<HTMLInputElement>('.ai-session-rename-input');
+    if (!inputEl) return;
+    const sid = inputEl.dataset.renameInput ?? '';
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.stopPropagation(); finishRenameSession(sid, true, inputEl); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finishRenameSession(sid, false, inputEl); }
+  });
+  sessionManageList.addEventListener('focusout', (e) => {
+    const inputEl = (e.target as HTMLElement).closest<HTMLInputElement>('.ai-session-rename-input');
+    if (!inputEl) return;
+    const sid = inputEl.dataset.renameInput ?? '';
+    /* 延后到 click 之后提交：避免失焦立即重建 DOM 吞掉用户紧接着点击的 pin/归档按钮 */
+    setTimeout(() => finishRenameSession(sid, true, inputEl), 0);
   });
   offSessionOutside = (): void => {
     document.removeEventListener('mousedown', onSessionOutside, true);

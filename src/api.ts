@@ -97,6 +97,14 @@ export const sessionsGet = (projectId: string) =>
   call<ChatSession[]>('sessions_get', { projectId });
 export const sessionUpsert = (projectId: string, session: ChatSession) =>
   call<void>('session_upsert', { projectId, session });
+/** 会话管理面板原子修改置顶/名称（只传需要改的字段；后端广播 ai:session-meta 同步各窗口） */
+export const sessionSetMeta = (projectId: string, sessionId: string, patch: { pinned?: boolean; title?: string }) =>
+  call<void>('session_set_meta', {
+    projectId,
+    sessionId,
+    ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+  });
 /** 原子切换项目 AI 模式（只改目标字段；后端同时向该项目存活 pi 进程热推 /aishell-mode） */
 export const setAiMode = (projectId: string, mode: AiMode) =>
   call<void>('set_ai_mode', { projectId, mode });
@@ -369,6 +377,16 @@ export interface AiSessionTitleEvent {
 /** 后端标题生成完成事件；监听是全局的，调用方按 projectId/sessionId 隔离。 */
 export const onAiSessionTitle = (cb: (ev: AiSessionTitleEvent) => void): Promise<UnlistenFn> =>
   listen<AiSessionTitleEvent>('ai:session-title', (e) => cb(e.payload));
+/** 会话置顶/手动名称变更事件（session_set_meta 广播，主窗口与分离窗口同步用） */
+export interface AiSessionMetaEvent {
+  projectId: string;
+  sessionId: string;
+  title: string;
+  pinned: boolean;
+  autoTitleTriggered: boolean;
+}
+export const onAiSessionMeta = (cb: (ev: AiSessionMetaEvent) => void): Promise<UnlistenFn> =>
+  listen<AiSessionMetaEvent>('ai:session-meta', (e) => cb(e.payload));
 export const aiAbort = (key: string) => call<void>('ai_abort', { key });
 /** pi 运行时诊断（候选路径命中情况 + 安装目录实际内容），供控制台输出排查安装版问题 */
 export const aiDebugInfo = () => call<string>('ai_debug_info');

@@ -424,6 +424,7 @@ mod tests {
                     messages: vec![],
                     auto_title_triggered: false,
                     archived: false,
+                    pinned: false,
                 },
             )
             .unwrap();

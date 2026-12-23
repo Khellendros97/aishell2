@@ -456,6 +456,8 @@ export interface ChatSession {
   autoTitleTriggered?: boolean;
   /** 会话已归档（归档后不出现在前端会话列表，数据仍保留）；旧配置无此字段按未归档 */
   archived?: boolean;
+  /** 会话已置顶（pin）：在会话管理中切换，快捷下拉优先展示；旧配置无此字段按未置顶 */
+  pinned?: boolean;
 }
 
 /** 归档对话框的目录/笔记选择器数据（notes_list 命令返回；相对路径 '/' 分隔、已排序） */

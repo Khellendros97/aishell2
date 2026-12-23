@@ -326,6 +326,7 @@ pub fn run() {
             store::ensure_project_dirs,
             store::sessions_get,
             store::session_upsert,
+                store::session_set_meta,
             store::set_server_locked,
             store::save_db_connection,
             store::delete_db_connection,
