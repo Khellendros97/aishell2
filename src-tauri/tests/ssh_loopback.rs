@@ -798,6 +798,7 @@ async fn locked_server_blocks_ai_remote_but_manual_paths_ok() {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: aishell_lib::store::AiMode::Yolo,
+                pinned: false,
             })
             .expect("登记项目应成功");
 
@@ -957,6 +958,7 @@ async fn remote_run_command_blocks_when_snapshot_fails() {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: aishell_lib::store::AiMode::Yolo,
+                pinned: false,
             })
             .expect("登记项目应成功");
 
@@ -1054,6 +1056,7 @@ async fn remote_run_command_blocks_when_snapshot_fails() {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: aishell_lib::store::AiMode::Yolo,
+                pinned: false,
             })
             .expect("登记项目应成功");
         let result = actions2

@@ -201,6 +201,8 @@ export interface Project {
   folder: string;
   /** AI 助手模式；旧数据无此字段按 suggest */
   aiMode: AiMode;
+  /** 是否置顶项目（欢迎页「置顶」分组展示；后端由 project_set_pinned 专门维护） */
+  pinned: boolean;
 }
 
 /** AI 动作审计记录（随 assistant 消息持久化，历史只读展示） */

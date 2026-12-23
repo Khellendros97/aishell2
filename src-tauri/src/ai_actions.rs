@@ -1466,6 +1466,7 @@ impl AiActions {
                     quick_commands: Vec::new(),
                     folder: get("folder"),
                     ai_mode: Default::default(),
+                    pinned: false,
                 };
                 let pid = p.id.clone();
                 self.store.upsert_project(p)?;
@@ -2915,6 +2916,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: crate::store::AiMode::Agent,
+                pinned: false,
             })
             .unwrap();
 
@@ -2942,6 +2944,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: crate::store::AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         let text = actions.list_servers("proj-empty").unwrap();

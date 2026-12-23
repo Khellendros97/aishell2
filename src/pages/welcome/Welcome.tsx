@@ -33,7 +33,7 @@ import type { AppState, Project, Server } from '../../types';
 import {
   createProjectFolder, deleteFolderWithProjects, deleteProject, deleteProjectFolder,
   deleteServer, ensureProjectDirs, getState, getTaskProject, openDialog, renameProjectFolder,
-  saveSettings, setUiExpanded, upsertProject,
+  saveSettings, setUiExpanded, upsertProject, projectSetPinned,
 } from '../../api';
 import { attachCombo, confirmDialog, promptDialog, toast, uid } from '../../ui';
 import { Icon } from '../../shared/Icon';
@@ -47,6 +47,7 @@ import { AiPanel } from '../workbench/ai/AiPanel';
 import { isAiDetached, subscribeAiDetach } from '../workbench/ai/ai-engine';
 import type { AiPanelController } from '../workbench/ai/ai-engine';
 import { Statusbar } from '../../components/Statusbar';
+import { ImportServersPanel } from '../../components/ImportServersPanel';
 import { usePanelResize } from '../../shared/panelResize';
 import '../welcome.css';
 
@@ -172,6 +173,8 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   /** 「最近打开」特殊分类的展开状态（不落盘：每个欢迎页实例默认展开） */
   const [recentExpanded, setRecentExpanded] = useState(true);
+  /** 「置顶」特殊分类展开状态（默认展开，会话内保留） */
+  const [pinnedExpanded, setPinnedExpanded] = useState(true);
   /** 列表视图中展开子表（绑定服务器）的项目 id */
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
   /** 拖拽中项目 id（.dragging 视觉态，随 React 渲染管理） */
@@ -222,6 +225,10 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   const [srvEditingId, setSrvEditingId] = useState<string | null>(null);
   /** 新建服务器自动并入该项目的绑定 */
   const [srvContextProjectId, setSrvContextProjectId] = useState<string | null>(null);
+  /** 添加服务器弹层（新建态）：import = 导入已有主机 / create = 新增主机 */
+  const [srvTab, setSrvTab] = useState<'import' | 'create'>('create');
+  const [importSrvIds, setImportSrvIds] = useState<string[]>([]);
+  const [importSrvBusy, setImportSrvBusy] = useState(false);
   const srvFormRef = useRef<ServerFormHandle>(null);
 
   /* ---------- 非渲染状态 ---------- */
@@ -553,6 +560,7 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
           // 新项目默认建议模式（不扩大权限；模式按项目持久化）
           aiMode: 'suggest',
           folder,
+          pinned: false,
         };
         await upsertProject(proj);
       } catch (err) {
@@ -569,6 +577,19 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   /** 后端数据变化广播：命令面板同款事件，通知保活的工作台（绑定服务器等）返回后刷新，避免列表过期 */
   function notifyDataChanged(): void {
     window.dispatchEvent(new CustomEvent('aishell:data-changed'));
+  }
+
+  /** 项目卡片/列表行 pin 按钮：切换置顶并落盘（后端 project_set_pinned 保证旧 upsert 快照不冲掉） */
+  async function toggleProjectPin(p: Project): Promise<void> {
+    const nextPinned = !p.pinned;
+    setDb((prev) => ({ ...prev, projects: prev.projects.map((x) => (x.id === p.id ? { ...x, pinned: nextPinned } : x)) }));
+    try {
+      await projectSetPinned(p.id, nextPinned);
+      notifyDataChanged();
+    } catch (err) {
+      setDb((prev) => ({ ...prev, projects: prev.projects.map((x) => (x.id === p.id ? { ...x, pinned: !nextPinned } : x)) }));
+      toast(String(err), 'error');
+    }
   }
 
   /* ---------- 服务器多选列表（平铺，仅搜索过滤） ---------- */
@@ -632,6 +653,8 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
     setSrvEditingId(server ? server.id : null);
     setSrvContextProjectId(contextProjectId);
     setSrvErr(null);
+    setSrvTab('create');
+    setImportSrvIds([]);
     setSrvHidden(false);
     srvOpenRafRef.current = window.requestAnimationFrame(() => {
       srvOpenRafRef.current = null;
@@ -701,6 +724,35 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
       toast('服务器已创建', 'success');
     }
     closeSrvModal();
+  }
+
+  /** 「导入已有主机」：把勾选的全局服务器并入目标项目绑定（复用全局主机配置，不重复建服务器） */
+  async function importSrvToProject(): Promise<void> {
+    const projId = srvContextProjectId;
+    if (!projId || !importSrvIds.length || importSrvBusy) return;
+    setImportSrvBusy(true);
+    try {
+      const state = await getState();
+      const proj = state.projects.find((p) => p.id === projId) ?? db.projects.find((p) => p.id === projId);
+      if (!proj) throw new Error('目标项目不存在，请刷新后重试');
+      const serverIds = [...proj.serverIds];
+      let added = 0;
+      for (const id of importSrvIds) {
+        if (!serverIds.includes(id)) { serverIds.push(id); added++; }
+      }
+      if (added) {
+        const updated = { ...proj, serverIds };
+        await upsertProject(updated);
+        setDb((prev) => ({ ...prev, projects: prev.projects.map((p) => (p.id === projId ? updated : p)) }));
+      }
+      closeSrvModal();
+      notifyDataChanged();
+      toast(added ? '已导入 ' + added + ' 台主机到当前项目' : '所选主机均已绑定到当前项目', added ? 'success' : 'info');
+    } catch (err) {
+      toast('导入主机失败：' + String(err), 'error');
+    } finally {
+      setImportSrvBusy(false);
+    }
   }
 
   /** 删除服务器（列表视图子表）：后端级联从绑定项目 serverIds 中移除，本地同步 */
@@ -888,12 +940,17 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
   // 「全部展开 / 全部折叠」单按钮：按当前状态切换，图标 = 目标动作（含未分类组与「最近打开」）
   const folderPaths = collectFolderPaths(folderTree);
   const allFolderKeys = ['', ...folderPaths];
-  const allExpanded = (folderPaths.length > 0 || recentProjects.length > 0)
+  // 「置顶」特殊分类：所有 pinned 项目（非搜索态展示在最上方，虚拟分类不参与拖拽投放）
+  const pinnedProjects = searching ? [] : projects.filter((p) => p.pinned);
+  const allExpanded = (folderPaths.length > 0 || recentProjects.length > 0 || pinnedProjects.length > 0)
     && allFolderKeys.every((k) => expandedGroups.has(k))
-    && (!recentProjects.length || recentExpanded);
+    && (!recentProjects.length || recentExpanded)
+    && (!pinnedProjects.length || pinnedExpanded);
   const wsDir = db.settings.workspaceDir || '';
   /** 搜索态强制展开命中子树；平时按折叠状态 */
   const expandedOf = (path: string): boolean => searching || expandedGroups.has(path);
+  /** 添加服务器弹层绑定的目标项目（导入已有主机标签页据此标记已绑定项） */
+  const srvContextProject = srvContextProjectId ? db.projects.find((p) => p.id === srvContextProjectId) ?? null : null;
 
   /** 卡片视图：单张项目卡片（标签最多 5 个：超过 5 台显示前 4 个 + 「+剩余数量」） */
   const projectCardEl = (p: Project): JSX.Element => {
@@ -916,6 +973,9 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
         <div className="pc-head">
           <span className="pc-name ellipsis">{p.name}</span>
           <div className="pc-actions">
+            <button className={'icon-btn' + (p.pinned ? ' active' : '')} data-act="pin" data-id={p.id}
+              title={p.pinned ? '取消置顶' : '置顶项目'} aria-pressed={p.pinned}
+              onClick={(e) => { e.stopPropagation(); void toggleProjectPin(p); }}><Icon name="pin" /></button>
             <button className="icon-btn" data-act="edit" data-id={p.id} title="编辑项目"
               onClick={(e) => { e.stopPropagation(); openModal('edit', p.id); }}><Icon name="gear" /></button>
             <button className="icon-btn danger" data-act="delete" data-id={p.id} title="删除项目"
@@ -965,6 +1025,9 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
           <span className="pr-path mono ellipsis" title={displayPath}>{displayPath}</span>
           <span className="tag pr-count">{servers.length} 台服务器</span>
           <div className="pr-actions">
+            <button className={'icon-btn' + (p.pinned ? ' active' : '')} data-act="pin" data-id={p.id}
+              title={p.pinned ? '取消置顶' : '置顶项目'} aria-pressed={p.pinned}
+              onClick={(e) => { e.stopPropagation(); void toggleProjectPin(p); }}><Icon name="pin" /></button>
             <button className="icon-btn" data-act="open" data-id={p.id} title="打开项目"
               onClick={(e) => { e.stopPropagation(); navigate('#/workbench?project=' + p.id); }}><Icon name="externalLink" /></button>
             <button className="icon-btn" data-act="edit" data-id={p.id} title="编辑项目"
@@ -1097,11 +1160,13 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
               if (allExpanded) {
                 setExpandedGroups(new Set());
                 setRecentExpanded(false);
+                setPinnedExpanded(false);
                 persistGroupsExpanded(new Set());
               } else {
                 const next = new Set(allFolderKeys);
                 setExpandedGroups(next);
                 setRecentExpanded(true);
+                setPinnedExpanded(true);
                 persistGroupsExpanded(next);
               }
             }}>
@@ -1142,6 +1207,19 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
         )}
 
         <div id="proj-groups" onDragOver={onGroupsDragOver} onDrop={onGroupsDrop}>
+          {/* 特殊分类「置顶」：已置顶项目（虚拟分类，不参与拖拽投放，固定显示在最上方） */}
+          {pinnedProjects.length > 0 && (
+            <div className="proj-group">
+              <div className="proj-group-title" onClick={() => setPinnedExpanded((v) => !v)}>
+                <span className="pgt-folder"><Icon name="pin" /></span>
+                <span className="pgt-name" title="已置顶的项目（在项目卡片或列表行点击 pin 图标置顶）">置顶</span>
+                <span className="tag" title="已置顶的项目数">{pinnedProjects.length}</span>
+              </div>
+              <div className={'proj-group-body' + (pinnedExpanded ? '' : ' hidden')}>
+                {renderGroupBody(pinnedProjects)}
+              </div>
+            </div>
+          )}
           {/* 特殊分类「最近打开」：最近打开过的项目（最多 10 个，MRU 序）；虚拟分类不参与拖拽投放 */}
           {recentProjects.length > 0 && (
             <div className="proj-group">
@@ -1319,12 +1397,33 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
             <button className="icon-btn" id="srv-modal-close" title="关闭" onClick={closeSrvModal}><Icon name="x" /></button>
           </div>
           <div className="modal-body">
-            <div id="srv-form"><ServerForm ref={srvFormRef} credentials={db.credentials} allTags={allTagOptions} /></div>
+            {!srvEditingId ? (
+              <div className="srv-create-tabs" role="tablist" aria-label="服务器连接方式">
+                <button type="button" role="tab" aria-selected={srvTab === 'import'}
+                  className={'srv-create-tab' + (srvTab === 'import' ? ' active' : '')}
+                  onClick={() => setSrvTab('import')}>导入已有主机</button>
+                <button type="button" role="tab" aria-selected={srvTab === 'create'}
+                  className={'srv-create-tab' + (srvTab === 'create' ? ' active' : '')}
+                  onClick={() => setSrvTab('create')}>新增主机</button>
+              </div>
+            ) : null}
+            <div id="srv-form" className={!srvEditingId && srvTab === 'import' ? 'hidden' : ''}><ServerForm ref={srvFormRef} credentials={db.credentials} allTags={allTagOptions} /></div>
+            {!srvEditingId && srvTab === 'import' ? (
+              <ImportServersPanel servers={db.servers} boundIds={srvContextProject ? srvContextProject.serverIds : []}
+                selectedIds={importSrvIds} onSelectedChange={setImportSrvIds} />
+            ) : null}
             <div className={`error${srvErr === null ? ' hidden' : ''}`} id="srv-err">{srvErr}</div>
           </div>
           <div className="modal-foot">
             <button className="btn" id="srv-cancel" onClick={closeSrvModal}>取消</button>
-            <button className="btn primary" id="srv-save" onClick={() => void saveSrvModal()}>保存</button>
+            {!srvEditingId && srvTab === 'import' ? (
+              <button className="btn primary" id="srv-import" disabled={!importSrvIds.length || importSrvBusy}
+                onClick={() => void importSrvToProject()}>
+                {importSrvBusy ? '导入中…' : '导入到当前项目' + (importSrvIds.length ? ' (' + importSrvIds.length + ')' : '')}
+              </button>
+            ) : (
+              <button className="btn primary" id="srv-save" onClick={() => void saveSrvModal()}>保存</button>
+            )}
           </div>
         </div>
       </div>

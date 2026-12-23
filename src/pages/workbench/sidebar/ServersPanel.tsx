@@ -26,6 +26,7 @@ import { Icon } from '../../../shared/Icon';
 import { matchServer, parseSearchQuery, toggleTagInQuery, topTags } from '../../../shared/search';
 import type { SidebarPanelDef } from './panel-types';
 import { ServerForm, type ServerFormHandle } from '../../settings/ServerForm';
+import { ImportServersPanel } from '../../../components/ImportServersPanel';
 import { saveServerWithCredentialChoice } from '../../settings/server-save';
 import { openMcpModal } from './McpModal';
 import { DB_COMMAND_GROUPS, DB_DEFAULT_COMMANDS, DB_DEFAULT_PORTS, DB_KIND_LABEL } from '../db';
@@ -386,6 +387,10 @@ function ServersPanelBody(): JSX.Element {
   /* 新建/编辑服务器模态(常驻挂载,hidden/open 切换) */
   const [srvState, openSrv, closeSrv] = useFadeModal();
   const [srvEditing, setSrvEditing] = useState<Server | null>(null);
+  /* 新建态双标签页：import = 导入全局已有主机 / create = 新增主机（编辑态不显示标签页） */
+  const [srvTab, setSrvTab] = useState<'import' | 'create'>('create');
+  const [importSrvIds, setImportSrvIds] = useState<string[]>([]);
+  const [importSrvBusy, setImportSrvBusy] = useState(false);
   const srvFormRef = useRef<ServerFormHandle>(null);
 
   /* SSH跳转设置模态(create/edit/只读三形态) + 目标主机模态 */
@@ -461,6 +466,8 @@ function ServersPanelBody(): JSX.Element {
   /* ---------- 新建/编辑服务器 ---------- */
   const openCreateModal = (): void => {
     setSrvEditing(null);
+    setSrvTab('create');
+    setImportSrvIds([]);
     srvFormRef.current?.fill(null); // 每次打开重置表单(密码/密钥路径不留上次输入)
     openSrv();
     srvFormRef.current?.focusFirst();
@@ -469,6 +476,7 @@ function ServersPanelBody(): JSX.Element {
   /** 编辑入口:预填当前服务器配置(密码永不回显),保存走 upsert_server 且密码留空 = 保持原值 */
   const openEditModal = (server: Server): void => {
     setSrvEditing(server);
+    setSrvTab('create');
     srvFormRef.current?.fill(server);
     openSrv();
     srvFormRef.current?.focusFirst();
@@ -616,6 +624,40 @@ function ServersPanelBody(): JSX.Element {
       s.setProject({ ...project, serverIds: latest.serverIds }); // 同步内存单例,避免下次绑定再次覆盖
     } catch {
       /* 绑定失败不阻断保存(服务器本体已落盘) */
+    }
+  };
+
+  /** 「导入已有主机」标签页：把勾选的全局主机并入当前项目 serverIds（不新建服务器、不动凭据） */
+  const importServersToProject = async (): Promise<void> => {
+    const cur = useWorkbench.getState().project;
+    if (!cur) {
+      toast('当前没有可绑定主机的项目', 'error');
+      return;
+    }
+    if (!importSrvIds.length || importSrvBusy) return;
+    setImportSrvBusy(true);
+    try {
+      // 拉最新项目合并 serverIds，避免覆盖期间其他页面的绑定变更
+      const state = await getState();
+      const latest = state.projects.find((p) => p.id === cur.id) ?? cur;
+      const serverIds = [...latest.serverIds];
+      let added = 0;
+      for (const id of importSrvIds) {
+        if (!serverIds.includes(id)) { serverIds.push(id); added++; }
+      }
+      if (added) {
+        await upsertProject({ ...latest, serverIds });
+        useWorkbench.getState().setProject({ ...cur, serverIds });
+        wbEvents.emit('project-changed');
+        window.dispatchEvent(new CustomEvent('aishell:data-changed'));
+      }
+      closeSrv();
+      setImportSrvIds([]);
+      toast(added ? '已导入 ' + added + ' 台主机到当前项目' : '所选主机均已绑定到当前项目', added ? 'success' : 'info');
+    } catch (err) {
+      toast('导入主机失败: ' + String(err), 'error');
+    } finally {
+      setImportSrvBusy(false);
     }
   };
 
@@ -1067,13 +1109,36 @@ function ServersPanelBody(): JSX.Element {
             <button className="icon-btn" title="关闭" onClick={closeSrv}><Icon name="x" /></button>
           </div>
           <div className="modal-body">
-            <ServerForm ref={srvFormRef} credentials={credentials} allTags={allTagOptions} />
+            {!srvEditing ? (
+              <div className="srv-create-tabs" role="tablist" aria-label="服务器连接方式">
+                <button type="button" role="tab" aria-selected={srvTab === 'import'}
+                  className={'srv-create-tab' + (srvTab === 'import' ? ' active' : '')}
+                  onClick={() => setSrvTab('import')}>导入已有主机</button>
+                <button type="button" role="tab" aria-selected={srvTab === 'create'}
+                  className={'srv-create-tab' + (srvTab === 'create' ? ' active' : '')}
+                  onClick={() => setSrvTab('create')}>新增主机</button>
+              </div>
+            ) : null}
+            <div className={!srvEditing && srvTab === 'import' ? 'hidden' : ''}>
+              <ServerForm ref={srvFormRef} credentials={credentials} allTags={allTagOptions} />
+            </div>
+            {!srvEditing && srvTab === 'import' ? (
+              <ImportServersPanel servers={servers} boundIds={project?.serverIds ?? []}
+                selectedIds={importSrvIds} onSelectedChange={setImportSrvIds} />
+            ) : null}
           </div>
           <div className="modal-foot">
             <button className="btn" onClick={closeSrv}>取消</button>
-            <button className="btn primary" onClick={() => void saveServer()}>
-              {srvEditing ? '保存' : '创建并绑定到当前项目'}
-            </button>
+            {!srvEditing && srvTab === 'import' ? (
+              <button className="btn primary" disabled={!importSrvIds.length || importSrvBusy}
+                onClick={() => void importServersToProject()}>
+                {importSrvBusy ? '导入中…' : '导入到当前项目' + (importSrvIds.length ? ' (' + importSrvIds.length + ')' : '')}
+              </button>
+            ) : (
+              <button className="btn primary" onClick={() => void saveServer()}>
+                {srvEditing ? '保存' : '创建并绑定到当前项目'}
+              </button>
+            )}
           </div>
         </div>
       </div>

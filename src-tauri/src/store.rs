@@ -839,6 +839,10 @@ pub struct Project {
     /// AI 助手模式（suggest/agent/yolo）；旧配置无此字段按 suggest（不扩大权限）。
     #[serde(default)]
     pub ai_mode: AiMode,
+    /// 是否置顶项目（欢迎页「置顶」分组展示）；旧配置无此字段按不置顶处理。
+    /// 由 project_set_pinned 专门维护，upsert_project 更新时保留原值。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// AI 动作审计记录（随 assistant 消息持久化，历史只读展示）。
@@ -1470,6 +1474,7 @@ fn task_project_for_workspace(workspace: &str) -> Project {
         quick_commands: Vec::new(),
         folder: String::new(),
         ai_mode: AiMode::Agent,
+        pinned: false,
     }
 }
 
@@ -3134,6 +3139,7 @@ impl Store {
                             quick_commands: Vec::new(),
                             folder: String::new(),
                             ai_mode: AiMode::default(),
+                            pinned: false,
                         });
                         result.projects_created += 1;
                     }
@@ -3158,7 +3164,12 @@ impl Store {
         let project_folder = project.folder.clone();
         self.with_state(|s| {
             match s.projects.iter_mut().find(|p| p.id == project.id) {
-                Some(slot) => *slot = project,
+                Some(slot) => {
+                    // 置顶状态由 project_set_pinned 专门维护：旧快照 upsert 不冲掉已置顶标记
+                    let mut updated = project;
+                    updated.pinned = slot.pinned;
+                    *slot = updated;
+                }
                 None => s.projects.push(project),
             }
             for f in folders {
@@ -3171,6 +3182,22 @@ impl Store {
                 s.project_folders.push(project_folder);
             }
             Ok(())
+        })
+    }
+
+    /// 设置项目置顶状态并返回更新后的 Project（由 project_set_pinned 命令调用）。
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<Project, String> {
+        if is_task_project_id(project_id) {
+            return Err("系统任务项目不可修改".to_string());
+        }
+        self.with_state(|s| {
+            match s.projects.iter_mut().find(|p| p.id == project_id) {
+                Some(p) => {
+                    p.pinned = pinned;
+                    Ok(p.clone())
+                }
+                None => Err(format!("项目不存在：{project_id}")),
+            }
         })
     }
 
@@ -4093,6 +4120,16 @@ pub async fn upsert_project(store: State<'_, Arc<Store>>, project: Project) -> R
     store.upsert_project(project)
 }
 
+/** 设置项目置顶状态；返回最新 Project 供前端直接落本地状态。 */
+#[tauri::command]
+pub async fn project_set_pinned(
+    store: State<'_, Arc<Store>>,
+    project_id: String,
+    pinned: bool,
+) -> Result<Project, String> {
+    store.set_project_pinned(&project_id, pinned)
+}
+
 /// 记录一次项目打开（欢迎页「最近打开」MRU）；项目不存在返回中文错误。
 #[tauri::command]
 pub async fn touch_project_opened(
@@ -4463,6 +4500,7 @@ mod tests {
                 }],
                 folder: "生产环境".to_string(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             }],
             sessions: {
                 let mut m = HashMap::new();
@@ -4829,6 +4867,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -5076,6 +5115,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -5804,6 +5844,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: "生产环境".to_string(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         store
@@ -5815,6 +5856,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -5913,6 +5955,7 @@ mod tests {
                     quick_commands: vec![],
                     folder: "旧目录".to_string(),
                     ai_mode: AiMode::Suggest,
+                    pinned: false,
                 });
                 Ok(())
             })
@@ -5973,6 +6016,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: "生产环境".to_string(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         // 目录下仍有项目 → 中文错误
@@ -6005,6 +6049,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: "华东".to_string(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         store
@@ -6016,6 +6061,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: "华东/浙江省".to_string(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -6083,6 +6129,7 @@ mod tests {
             quick_commands: vec![],
             folder: folder.to_string(),
             ai_mode: AiMode::Suggest,
+            pinned: false,
         };
         store.upsert_project(proj("proj-b-1", "华东")).unwrap();
         store.upsert_project(proj("proj-b-2", "华东/浙江省")).unwrap();
@@ -6181,6 +6228,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -6268,11 +6316,35 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
         assert_eq!(store.clear_unreferenced_servers().unwrap(), 0);
         assert_eq!(store.state.lock().unwrap().servers.len(), 2);
+    }
+
+    #[test]
+    fn project_pin_persists_and_survives_stale_upsert() {
+        let dir = temp_config_dir("project-pin");
+        let store = test_store(dir);
+        let mk = |id: &str| Project {
+            id: id.to_string(),
+            name: "置顶测试".to_string(),
+            path: None,
+            server_ids: vec![],
+            quick_commands: vec![],
+            folder: String::new(),
+            ai_mode: AiMode::Suggest,
+            pinned: false,
+        };
+        store.upsert_project(mk("proj-pin-1")).unwrap();
+        assert!(store.set_project_pinned("proj-pin-1", true).unwrap().pinned);
+        // 旧前端快照（pinned=false）upsert 不冲掉置顶
+        store.upsert_project(mk("proj-pin-1")).unwrap();
+        assert!(store.state.lock().unwrap().projects.iter().any(|p| p.id == "proj-pin-1" && p.pinned));
+        assert!(!store.set_project_pinned("proj-pin-1", false).unwrap().pinned);
+        assert!(store.set_project_pinned("proj-pin-none", true).is_err());
     }
 
     #[test]
@@ -6287,6 +6359,7 @@ mod tests {
             quick_commands: vec![],
             folder: folder.to_string(),
             ai_mode: AiMode::Suggest,
+            pinned: false,
         };
         // 非空 folder 自动注册
         store.upsert_project(mk("生产环境")).unwrap();
@@ -6411,6 +6484,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Agent,
+                pinned: false,
             })
             .unwrap();
         let r = store
@@ -6807,6 +6881,7 @@ mod tests {
             }],
             folder: String::new(),
             ai_mode: AiMode::Suggest,
+            pinned: false,
         };
         // 两个项目各有一条命令挂在「常用」下，其中一个还带 global
         store.upsert_project(mk("a", "常用")).unwrap();
@@ -6881,6 +6956,7 @@ mod tests {
                     }],
                     folder: String::new(),
                     ai_mode: AiMode::Suggest,
+                    pinned: false,
                 });
                 Ok(())
             })
@@ -6943,6 +7019,7 @@ mod tests {
                 }],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         // 目录下仍有命令（任意项目）→ 中文错误
@@ -6963,6 +7040,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         store.delete_command_folder("常用").unwrap();
@@ -6983,6 +7061,7 @@ mod tests {
             quick_commands: qcs,
             folder: String::new(),
             ai_mode: AiMode::Suggest,
+            pinned: false,
         };
         // 非空 folder 自动注册
         store
@@ -7312,6 +7391,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         store.delete_project("proj-x").unwrap();
@@ -7647,6 +7727,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Agent,
+                pinned: false,
             })
             .unwrap();
 
@@ -7983,6 +8064,7 @@ mod tests {
             quick_commands: Vec::new(),
             folder: String::new(),
             ai_mode: AiMode::Yolo,
+            pinned: false,
         };
         assert_eq!(
             store.upsert_project(task),
@@ -8002,6 +8084,7 @@ mod tests {
                     quick_commands: Vec::new(),
                     folder: String::new(),
                     ai_mode: AiMode::Agent,
+                    pinned: false,
                 });
                 Ok(())
             })
@@ -8049,6 +8132,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         store
@@ -8060,6 +8144,7 @@ mod tests {
                 quick_commands: vec![],
                 folder: String::new(),
                 ai_mode: AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
 
@@ -9079,6 +9164,7 @@ mod tests {
             quick_commands: Vec::new(),
             folder: String::new(),
             ai_mode: AiMode::default(),
+            pinned: false,
         };
         for id in ["p1", "p2", "p3"] {
             store.upsert_project(project(id)).unwrap();

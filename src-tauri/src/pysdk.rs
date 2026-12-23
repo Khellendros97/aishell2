@@ -484,6 +484,7 @@ mod tests {
                 quick_commands: Vec::new(),
                 folder: String::new(),
                 ai_mode: Default::default(),
+                pinned: false,
             })
             .unwrap();
         let ssh = Arc::new(crate::ssh::SshManager::new(Arc::clone(&store)));

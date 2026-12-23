@@ -1,0 +1,42 @@
+/* 「新建服务器连接」双标签页与导入已有主机列表样式（Welcome 与侧栏 ServersPanel 共用） */
+.srv-create-tabs {
+  display: flex; align-items: center; gap: 18px;
+  margin: -4px 0 12px; border-bottom: 1px solid var(--border);
+}
+.srv-create-tab {
+  appearance: none; background: transparent; border: none; cursor: pointer;
+  padding: 7px 2px 8px; font-size: 12.5px; color: var(--text-2); font-weight: 500;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.srv-create-tab:hover { color: var(--text-0); }
+.srv-create-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+
+.import-servers-panel { display: flex; flex-direction: column; gap: 8px; }
+.import-servers-toolbar { display: flex; align-items: center; gap: 8px; }
+.import-servers-toolbar .input { flex: 1; min-width: 0; }
+.import-servers-toolbar .btn { flex: none; }
+.import-servers-summary {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11.5px; color: var(--text-2);
+}
+.import-servers-selected-count { color: var(--text-1); font-weight: 500; }
+.import-servers-list {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 300px; overflow-y: auto; padding-right: 2px;
+}
+.import-server-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; background: var(--bg-1);
+  border: 1px solid var(--border); border-radius: var(--radius-s);
+}
+.import-server-row.clickable { cursor: pointer; }
+.import-server-row.clickable:hover { background: var(--bg-2); }
+.import-server-row.selected { border-color: var(--accent); background: var(--accent-dim); }
+.import-server-row.bound { opacity: 0.55; cursor: not-allowed; }
+.import-server-row input[type="checkbox"] { accent-color: var(--accent); flex: none; margin: 0; }
+.import-server-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.import-server-name { font-size: 12.5px; font-weight: 600; color: var(--text-0); }
+.import-server-meta { font-size: 11.5px; color: var(--text-2); }
+.import-server-tags { display: flex; align-items: center; gap: 4px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 45%; }
+.import-server-tags .tag .ic { font-size: 10px; }
+.import-servers-empty { padding: 20px 8px; text-align: center; font-size: 12px; color: var(--text-2); }

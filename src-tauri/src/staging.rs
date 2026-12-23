@@ -2063,6 +2063,7 @@ mod tests {
                 quick_commands: Vec::new(),
                 folder: String::new(),
                 ai_mode: crate::store::AiMode::Suggest,
+                pinned: false,
             })
             .unwrap();
         (store, staging, project_dir)

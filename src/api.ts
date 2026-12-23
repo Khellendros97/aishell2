@@ -87,6 +87,9 @@ export const importXshellSessions = () => call<XshellImportResult>('import_xshel
 export const importXshellFromDir = (dir: string) =>
   call<XshellImportResult>('import_xshell_from_dir', { dir });
 export const upsertProject = (project: Project) => call<void>('upsert_project', { project });
+/** 设置项目置顶状态；返回后端最新 Project（避免本地旧快照字段不一致） */
+export const projectSetPinned = (projectId: string, pinned: boolean) =>
+  call<Project>('project_set_pinned', { projectId, pinned });
 /** 记录一次项目打开（欢迎页「最近打开」MRU；项目不存在时后端返回中文错误） */
 export const touchProjectOpened = (projectId: string) => call<void>('touch_project_opened', { projectId });
 export const deleteProject = (id: string) => call<void>('delete_project', { id });

@@ -321,6 +321,7 @@ pub fn run() {
             store::delete_server,
             store::delete_server_with_credentials,
             store::upsert_project,
+            store::project_set_pinned,
             store::touch_project_opened,
             delete_project_with_ai,
             store::ensure_project_dirs,

@@ -80,6 +80,7 @@
 .welcome-page .pc-head { display: flex; align-items: center; gap: 4px; }
 .welcome-page .pc-name { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; }
 .welcome-page .pc-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.welcome-page .pc-actions .icon-btn.active, .welcome-page .pr-actions .icon-btn.active { color: var(--accent); }
 .welcome-page .pc-path { font-size: 12px; color: var(--text-2); }
 .welcome-page .pc-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 

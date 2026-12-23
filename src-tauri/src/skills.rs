@@ -963,6 +963,7 @@ mod tests {
                 quick_commands: Vec::new(),
                 folder: String::new(),
                 ai_mode: Default::default(),
+                pinned: false,
             })
             .unwrap();
     }
