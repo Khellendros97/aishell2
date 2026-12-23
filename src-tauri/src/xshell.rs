@@ -286,15 +286,11 @@ fn session_needs_attention(sv: &Server, user_key: &str, user_keys_dir: &Path) ->
     let Some(text) = decode_xsh(&bytes) else {
         return true;
     };
-    if text
+    text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .is_some_and(|first| first.contains("NSSSH"))
-    {
-        return true;
-    }
-    false
 }
 
 // ---------------------------------------------------------------- 目录扫描
