@@ -16,6 +16,7 @@
 .wbs-edit { width: 26px; height: 26px; font-size: 14px; }
 .wbs-lock.locked { background: var(--red-dim); color: var(--red); }
 .wbs-lock.locked:hover { background: var(--red-dim); color: var(--red); }
+.wbs-server-actions .icon-btn.pinned-on { color: var(--accent); background: var(--accent-dim); }
 .wbs-server-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .wbs-server-actions .icon-btn {
   width: 26px; height: 26px; font-size: 14px;

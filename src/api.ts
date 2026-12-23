@@ -114,6 +114,9 @@ export const setAiMode = (projectId: string, mode: AiMode) =>
 /** 原子切换服务器 AI 操作锁（只改目标字段；仅约束 AI 远程动作） */
 export const setServerLocked = (id: string, locked: boolean) =>
   call<void>('set_server_locked', { id, locked });
+/** 切换服务器置顶状态（仅改 pinned 字段） */
+export const setServerPinned = (id: string, pinned: boolean) =>
+  call<void>('set_server_pinned', { id, pinned });
 
 /* ---------------- 数据库连接（AI 受管查询通道） ----------------
    password 传 null 表示不修改已保存的密码；连接列表随 getState 返回。 */

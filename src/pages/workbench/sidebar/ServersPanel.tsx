@@ -18,7 +18,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Credential, DbConnection, DbKind, McpDeviceConfig, Server } from '../../../types';
 import {
   deleteDbConnection, deleteServer, deleteServerWithCredentials, getState, saveDbConnection,
-  setServerLocked, upsertProject,
+  setServerLocked, setServerPinned, upsertProject,
 } from '../../../api';
 import { useWorkbench, wbEvents, wbHandles } from '../../../stores/workbench';
 import { confirmDialog, showContextMenu, toast, uid } from '../../../ui';
@@ -886,6 +886,18 @@ function ServersPanelBody(): JSX.Element {
     sorted.sort((a, b) => (serverLastVisit[b.id] ?? 0) - (serverLastVisit[a.id] ?? 0)
       || a.name.localeCompare(b.name, 'zh'));
   }
+  // 置顶服务器始终排在最前；组内保持上方所选排序方式（sort 稳定）
+  sorted.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+
+  /** 切换服务器置顶：置顶卡片在服务器列表中排最前，广播刷新保活页面 */
+  const togglePin = (s: Server): void => {
+    void setServerPinned(s.id, !s.pinned)
+      .then(() => {
+        wbEvents.emit('project-changed');
+        window.dispatchEvent(new CustomEvent('aishell:data-changed'));
+      })
+      .catch((err) => toast('切换服务器置顶失败: ' + String(err), 'error'));
+  };
   // 热门 tag chips：当前项目内被引用最多的标签，点击切换进/出搜索条件
   const hotTags = topTags(bound);
   const activeTags = parsedQuery.tags;
@@ -1070,6 +1082,10 @@ function ServersPanelBody(): JSX.Element {
                         </button>
                         <button className="icon-btn wbs-sftp" title="SFTP 文件管理" aria-label="SFTP 文件管理" onClick={(e) => { e.stopPropagation(); openSftp(s); }}>
                           <Icon name="folder" />
+                        </button>
+                        <button className={s.pinned ? "icon-btn pinned-on" : "icon-btn"} title={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-label={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-pressed={s.pinned}
+                          onClick={(e) => { e.stopPropagation(); togglePin(s); }}>
+                          <Icon name="pin" />
                         </button>
                         {/* 「更多」下拉菜单:MCP 接入 / 数据库连接 / SSH跳转设置(非常用操作收纳进下拉)。
                             服务器已锁定(不允许 AI 访问)时 MCP 入口禁用(后端亦强制拒绝)。 */}

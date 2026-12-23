@@ -1168,6 +1168,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),

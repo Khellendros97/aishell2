@@ -329,6 +329,7 @@ pub fn run() {
             store::session_upsert,
                 store::session_set_meta,
             store::set_server_locked,
+            store::set_server_pinned,
             store::save_db_connection,
             store::delete_db_connection,
             mcp::mcp_set_device,

@@ -255,6 +255,7 @@ fn parse_session_file(path: &Path, rel: &Path, user_keys_dir: &Path) -> Option<(
         credential_id: None,
         // 新导入服务器默认未锁定（锁定是用户显式行为）
         locked: false,
+        pinned: false,
         is_bastion: false,
         bastion_id: None,
         tags: Vec::new(),

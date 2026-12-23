@@ -400,6 +400,9 @@ pub struct Server {
     /// AI 操作锁：仅约束 AI 发起的远程动作，不影响用户手动 SSH/SFTP；旧配置无此字段按未锁定。
     #[serde(default)]
     pub locked: bool,
+    /// 用户置顶：true 时在工作台服务器列表中排在最前；旧配置无此字段按未置顶。
+    #[serde(default)]
+    pub pinned: bool,
     /// 堡垒机开关：true = 本服务器作为跳板机，目标主机的 SSH/SFTP 连接经它转发；
     /// 卡片上据此打「堡垒机」标签。旧配置无此字段按普通服务器。
     #[serde(default)]
@@ -3061,6 +3064,7 @@ impl Store {
                         let mut merged = sv.clone();
                         merged.credential_id = slot.credential_id.clone();
                         merged.locked = slot.locked;
+                        merged.pinned = slot.pinned;
                         merged.is_bastion = slot.is_bastion;
                         merged.bastion_id = slot.bastion_id.clone();
                         if *slot == merged {
@@ -3817,6 +3821,19 @@ impl Store {
         })
     }
 
+    /// 设置服务器置顶状态（工作台服务器卡片 pin 按钮专用，避免整表单覆盖其它字段）。
+    pub fn set_server_pinned(&self, id: &str, pinned: bool) -> Result<(), String> {
+        self.with_state(|s| {
+            let sv = s
+                .servers
+                .iter_mut()
+                .find(|sv| sv.id == id)
+                .ok_or_else(|| format!("服务器不存在：{id}"))?;
+            sv.pinned = pinned;
+            Ok(())
+        })
+    }
+
     /// 服务器数据库连接列表（clone 返回，不含密码）。
     pub fn db_connections(&self, server_id: &str) -> Vec<DbConnection> {
         self.state
@@ -4216,6 +4233,15 @@ pub async fn set_server_locked(
 }
 
 #[tauri::command]
+pub async fn set_server_pinned(
+    store: State<'_, Arc<Store>>,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    store.set_server_pinned(&id, pinned)
+}
+
+#[tauri::command]
 pub async fn save_db_connection(
     store: State<'_, Arc<Store>>,
     server_id: String,
@@ -4356,6 +4382,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -4467,6 +4494,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: Some("credential-srv-1".to_string()),
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -4481,6 +4509,7 @@ mod tests {
                     key_path: "C:\\Users\\demo\\.ssh\\id_ed25519".to_string(),
                     credential_id: Some("credential-srv-2".to_string()),
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -4832,6 +4861,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -4851,6 +4881,7 @@ mod tests {
                     key_path: "C:\\key".to_string(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -5321,6 +5352,7 @@ mod tests {
             key_path: external_credential_key.to_string_lossy().into_owned(),
             credential_id: Some("c1".into()),
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -5335,6 +5367,7 @@ mod tests {
             key_path: external_server_key.to_string_lossy().into_owned(),
             credential_id: Some("c2".into()),
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -5603,6 +5636,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -5631,6 +5665,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: true,
             bastion_id: None,
             tags: Vec::new(),
@@ -5660,6 +5695,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: Some("srv-b".to_string()),
             tags: Vec::new(),
@@ -5676,6 +5712,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -5691,6 +5728,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: Some("srv-p".to_string()),
             tags: Vec::new(),
@@ -5708,6 +5746,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: Some("srv-ghost".to_string()),
             tags: Vec::new(),
@@ -5736,6 +5775,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: true,
             bastion_id: None,
             tags: Vec::new(),
@@ -5753,6 +5793,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: Some("srv-b".to_string()),
                     tags: Vec::new(),
@@ -6114,6 +6155,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -6203,6 +6245,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion,
             bastion_id: bastion_id.map(str::to_string),
             tags: Vec::new(),
@@ -6301,6 +6344,7 @@ mod tests {
             key_path: "key".to_string(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: Some(bastion_id.to_string()),
             tags: Vec::new(),
@@ -6395,6 +6439,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -7558,6 +7603,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -7711,6 +7757,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -7762,6 +7809,7 @@ mod tests {
                 key_path: String::new(),
                 credential_id: None,
                 locked: false,
+                pinned: false,
                 is_bastion: false,
                 bastion_id: None,
                 tags: Vec::new(),
@@ -7836,6 +7884,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -8177,6 +8226,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),
@@ -8218,6 +8268,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: true,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -8238,6 +8289,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -8263,6 +8315,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -8638,6 +8691,7 @@ mod tests {
                     key_path: String::new(),
                     credential_id: None,
                     locked: false,
+                    pinned: false,
                     is_bastion: false,
                     bastion_id: None,
                     tags: Vec::new(),
@@ -9239,6 +9293,7 @@ mod tests {
             key_path: String::new(),
             credential_id: None,
             locked: false,
+            pinned: false,
             is_bastion: false,
             bastion_id: None,
             tags: Vec::new(),

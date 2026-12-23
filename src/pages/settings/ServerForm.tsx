@@ -191,6 +191,7 @@ export const ServerForm = forwardRef<ServerFormHandle, ServerFormOptions>(
           keyPath: authType === 'password' ? '' : fields.keyPath.trim(),
           credentialId: fields.credentialId,
           locked: editing?.locked ?? false,
+          pinned: editing?.pinned ?? false,
           // 堡垒机字段不在表单里：编辑时原样保留（目标主机经 SSH跳转设置绑定）
           isBastion: editing?.isBastion ?? false,
           bastionId: editing?.bastionId ?? null,
