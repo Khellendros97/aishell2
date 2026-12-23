@@ -109,6 +109,8 @@
   border: 1px solid var(--border); border-radius: var(--radius-s);
 }
 .welcome-page .pr-server .ps-name { flex: none; min-width: 110px; font-size: 12px; font-weight: 600; }
+.welcome-page .pr-server .ps-name-link { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; cursor: pointer; border-radius: 4px; }
+.welcome-page .pr-server .ps-name-link:hover { color: var(--accent-hover); }
 .welcome-page .pr-server .ps-host { flex: 1; min-width: 100px; font-size: 11.5px; color: var(--text-2); }
 .welcome-page .pr-server .ps-user { flex: none; font-size: 11.5px; color: var(--text-1); }
 /* 用户自定义标签：单行显示溢出隐藏，不撑高行（数量多时截断展示） */

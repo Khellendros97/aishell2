@@ -1040,7 +1040,10 @@ export function Welcome(_props: { params: URLSearchParams }): JSX.Element {
           <div className="pr-servers">
             {servers.length ? servers.map((s) => (
               <div className="pr-server" key={s.id}>
-                <span className="ps-name ellipsis" title={s.name}>{s.name}</span>
+                <span className="ps-name ellipsis">
+                  <span className="ps-name-link" title={"打开项目并 SSH 连接「" + s.name + "」"}
+                    onClick={(e) => { e.stopPropagation(); navigate("#/workbench?project=" + p.id + "&server=" + s.id); }}>{s.name}</span>
+                </span>
                 <span className="ps-host mono">{s.host}:{s.port}</span>
                 <span className="ps-user">{s.username || '-'}</span>
                 {s.authType === 'password' ? <span className="tag blue">密码</span> : <span className="tag yellow">{s.authType === 'publickey' ? 'SSH 公钥' : '密钥'}</span>}

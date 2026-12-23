@@ -31,6 +31,7 @@ export default function App(): JSX.Element {
   const route = useHashRoute();
   const isWb = route.name === '/workbench';
   const target = isWb ? route.params.get('project') : null;
+  const targetServer = isWb ? route.params.get('server') : null;
   const [wb, setWb] = useState<WbInstance | null>(null);
 
   /* 根组件常驻监听，避免欢迎页卸载或工作台隐藏时丢失 SDK 导入通知。 */
@@ -82,6 +83,7 @@ export default function App(): JSX.Element {
             key={wb.key}
             active={isWb}
             targetParam={wb.targetParam}
+            targetServerParam={targetServer}
             onReady={(projectId) => setWb((cur) => (cur && cur.targetParam === wb.targetParam ? { ...cur, projectId } : cur))}
             onFail={() => setWb((cur) => (cur && cur.targetParam === wb.targetParam ? null : cur))}
           />

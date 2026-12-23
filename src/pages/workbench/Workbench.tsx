@@ -13,7 +13,7 @@
  * - panes 常驻挂载(keep-alive),active 仅切显隐 —— 终端/SSH/AI 会话不随标签切换销毁。
  * 项目装载失败自行导航回欢迎页并 onFail();实例销毁(换项目)时关闭全部标签并复位 store。
  */
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { getState, touchProjectOpened } from '../../api';
 import { navigate } from '../../router';
@@ -33,6 +33,26 @@ import { setWorkbenchActive } from './tabs/browser-engine';
 import { AiPanel } from './ai/AiPanel';
 import { consumePendingHistoryTab } from './history-open';
 import './workbench.css';
+
+/** 路由参数指定打开某台服务器 SSH 终端：校验服务器仍在后新建并激活 SSH 标签 */
+async function openServerSshTab(serverId: string): Promise<void> {
+  try {
+    const st = await getState();
+    const srv = st.servers.find((s) => s.id === serverId);
+    if (!srv) {
+      toast('该服务器配置已不存在，无法直接连接', 'error');
+      return;
+    }
+    useWorkbench.getState().openTab({
+      id: 'term:' + srv.id + ':' + uid('t'),
+      type: 'terminal',
+      title: srv.name,
+      data: { kind: 'ssh', serverId: srv.id },
+    });
+  } catch (err) {
+    toast('打开服务器 SSH 终端失败: ' + String(err), 'error');
+  }
+}
 
 /** 工作台 AI 面板的分离模式常量（模块级，避免每次渲染生成新对象触发 AiPanel 重挂） */
 const HOST_DETACH = { role: 'host', host: 'workbench' } as const;
@@ -100,13 +120,15 @@ export interface WorkbenchProps {
   active: boolean;
   /** 本实例创建时的路由目标项目参数(App 的 key 机制保证实例内稳定) */
   targetParam: string | null;
+  /** 路由 &server= 参数：打开该项目后直接新建并激活指定服务器的 SSH 终端 */
+  targetServerParam: string | null;
   /** 项目装载成功(登记保活 id) */
   onReady(projectId: string): void;
   /** 装载失败(已自行导航离开,App 销毁实例) */
   onFail(): void;
 }
 
-export default function Workbench({ active, targetParam, onReady, onFail }: WorkbenchProps): JSX.Element {
+export default function Workbench({ active, targetParam, targetServerParam, onReady, onFail }: WorkbenchProps): JSX.Element {
   const panel = useWorkbench((s) => s.panel);
   const aiVisible = useWorkbench((s) => s.aiVisible);
   const sidebarCollapsed = useWorkbench((s) => s.sidebarCollapsed);
@@ -123,6 +145,9 @@ export default function Workbench({ active, targetParam, onReady, onFail }: Work
   const sidebarResizerRef = useRef<HTMLDivElement>(null);
   const aiPanelRef = useRef<HTMLDivElement>(null);
   const aiResizerRef = useRef<HTMLDivElement>(null);
+  /* 服务器直达打开状态：记录项目装载完成与已处理过的 server 参数，支持工作台保活复用 */
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const handledServerRef = useRef<string | null>(null);
 
   usePanelResize(sidebarResizerRef, sidebarRef, 'left', (width) => {
     const workbench = workbenchRef.current;
@@ -164,20 +189,36 @@ export default function Workbench({ active, targetParam, onReady, onFail }: Work
       s.setPanel('explorer'); // 默认面板
       s.setAiVisible(true);   // AI 面板默认开(原型 #ai-panel 常驻布局)
       const openHistory = consumePendingHistoryTab();
+      // 指定服务器打开时：本地终端仍保留为标签但不抢激活，直接激活目标 SSH 终端
       s.openTab({
         id: 'term-local',
         type: 'terminal',
         title: '本地终端',
         data: { kind: 'local', cwd: project.path },
-        activate: !openHistory,
+        activate: !openHistory && !targetServerParam,
       });
       if (openHistory) s.openTab({ id: 'global-history', type: 'history', title: '全局历史' });
+      handledServerRef.current = targetServerParam;
+      if (targetServerParam) void openServerSshTab(targetServerParam);
+      setLoadedProjectId(project.id);
       onReady(project.id);
     })();
     return () => { alive = false; };
     // targetParam 经 App 的 key 机制保证实例内稳定,无需入依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* 工作台已挂载时（同项目保活复用）路由带 &server= 进入：直接打开对应 SSH 终端；
+     离开工作台路由时重置已处理标记，下次点击同一台服务器也能再次触发。 */
+  useEffect(() => {
+    if (!active) {
+      handledServerRef.current = null;
+      return;
+    }
+    if (!loadedProjectId || !targetServerParam || handledServerRef.current === targetServerParam) return;
+    handledServerRef.current = targetServerParam;
+    void openServerSshTab(targetServerParam);
+  }, [active, targetServerParam, loadedProjectId]);
 
   /* ---------- 项目数据变更(欢迎页/设置/命令面板广播 aishell:data-changed):重同步项目 ----------
      keep-alive 下本组件常驻挂载,编辑项目路径/名称/绑定服务器后返回工作台必须用最新值:
