@@ -83,7 +83,10 @@ export default function App(): JSX.Element {
             key={wb.key}
             active={isWb}
             targetParam={wb.targetParam}
-            targetServerParam={targetServer}
+            targetServerParam={
+              // 路由目标项目与本实例匹配时才透传 server 参数，避免换项目切换 key 期间旧实例抢先响应
+              (!target || target === (wb.projectId ?? wb.targetParam)) ? targetServer : null
+            }
             onReady={(projectId) => setWb((cur) => (cur && cur.targetParam === wb.targetParam ? { ...cur, projectId } : cur))}
             onFail={() => setWb((cur) => (cur && cur.targetParam === wb.targetParam ? null : cur))}
           />

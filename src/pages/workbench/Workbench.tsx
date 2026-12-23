@@ -34,7 +34,7 @@ import { AiPanel } from './ai/AiPanel';
 import { consumePendingHistoryTab } from './history-open';
 import './workbench.css';
 
-/** 路由参数指定打开某台服务器 SSH 终端：校验服务器仍在后新建并激活 SSH 标签 */
+/** 路由参数指定打开某台服务器 SSH 终端：校验服务器仍在；同服务器已有 SSH 标签则复用激活，否则新建并激活 */
 async function openServerSshTab(serverId: string): Promise<void> {
   try {
     const st = await getState();
@@ -43,7 +43,15 @@ async function openServerSshTab(serverId: string): Promise<void> {
       toast('该服务器配置已不存在，无法直接连接', 'error');
       return;
     }
-    useWorkbench.getState().openTab({
+    const s = useWorkbench.getState();
+    const existing = s.tabs.find(
+      (t) => t.type === 'terminal' && t.data.kind === 'ssh' && t.data.serverId === serverId,
+    );
+    if (existing) {
+      s.activateTab(existing.id);
+      return;
+    }
+    s.openTab({
       id: 'term:' + srv.id + ':' + uid('t'),
       type: 'terminal',
       title: srv.name,
@@ -189,14 +197,16 @@ export default function Workbench({ active, targetParam, targetServerParam, onRe
       s.setPanel('explorer'); // 默认面板
       s.setAiVisible(true);   // AI 面板默认开(原型 #ai-panel 常驻布局)
       const openHistory = consumePendingHistoryTab();
-      // 指定服务器打开时：本地终端仍保留为标签但不抢激活，直接激活目标 SSH 终端
-      s.openTab({
-        id: 'term-local',
-        type: 'terminal',
-        title: '本地终端',
-        data: { kind: 'local', cwd: project.path },
-        activate: !openHistory && !targetServerParam,
-      });
+      // 指定服务器直达时只打开目标 SSH 终端，不额外新建本地终端；普通进入仍默认打开本地终端
+      if (!targetServerParam) {
+        s.openTab({
+          id: 'term-local',
+          type: 'terminal',
+          title: '本地终端',
+          data: { kind: 'local', cwd: project.path },
+          activate: !openHistory,
+        });
+      }
       if (openHistory) s.openTab({ id: 'global-history', type: 'history', title: '全局历史' });
       handledServerRef.current = targetServerParam;
       if (targetServerParam) void openServerSshTab(targetServerParam);
@@ -216,6 +226,8 @@ export default function Workbench({ active, targetParam, targetServerParam, onRe
       return;
     }
     if (!loadedProjectId || !targetServerParam || handledServerRef.current === targetServerParam) return;
+    // 二次兜底：store 当前项目须已切换到本实例装载的项目，杜绝旧实例残留回调写入新标签
+    if (useWorkbench.getState().project?.id !== loadedProjectId) return;
     handledServerRef.current = targetServerParam;
     void openServerSshTab(targetServerParam);
   }, [active, targetServerParam, loadedProjectId]);
