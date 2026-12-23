@@ -323,19 +323,34 @@ function QuickCommandCard({ d, dragging, onDragStart, onDragEnd }: {
       </div>
       <div className="wbs-commands-qc-cmd mono" title={qc.command}>{qc.command}</div>
       <div className="wbs-commands-qc-actions">
-        <button className="btn small wbs-commands-copy" onClick={() => runOnTerminal('paste', qc.command)}>复制到终端</button>
         <button
-          className="btn small wbs-commands-copy-clip"
-          title="复制命令文本到系统剪贴板"
+          className="icon-btn wbs-commands-copy"
+          title="复制到终端"
+          aria-label="复制到终端"
+          onClick={() => runOnTerminal('paste', qc.command)}
+        >
+          <Icon name="terminal" />
+        </button>
+        <button
+          className="icon-btn wbs-commands-copy-clip"
+          title="复制到剪贴板"
+          aria-label="复制到剪贴板"
           onClick={() => {
             void copyText(qc.command)
               .then(() => toast('已复制到剪贴板', 'success'))
               .catch(() => toast('复制到剪贴板失败', 'error'));
           }}
         >
-          复制到剪贴板
+          <Icon name="copy" />
         </button>
-        <button className="btn small wbs-commands-run" onClick={() => runOnTerminal('execute', qc.command)}>立即执行</button>
+        <button
+          className="icon-btn wbs-commands-run"
+          title="立即执行"
+          aria-label="立即执行"
+          onClick={() => runOnTerminal('execute', qc.command)}
+        >
+          <Icon name="play" />
+        </button>
       </div>
     </div>
   );
