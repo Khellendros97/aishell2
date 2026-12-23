@@ -223,6 +223,13 @@ pub struct Settings {
     /// 空串表示不执行（默认）。旧配置无此字段时按空串处理。
     #[serde(default)]
     pub terminal_close_command: String,
+    /// 终端字体（CSS font-family，可含多字体回退）；空串使用前端默认字体栈。
+    /// 旧配置无此字段时按空串处理。
+    #[serde(default)]
+    pub terminal_font_family: String,
+    /// 终端字体大小（px，范围 8–32，默认 13）；旧配置无此字段时默认 13。
+    #[serde(default = "default_terminal_font_size")]
+    pub terminal_font_size: u32,
 }
 
 /// 全新安装（无 aishell.json）默认值：自动备份远程文件与自动切换工作区域按开启。
@@ -247,6 +254,8 @@ impl Default for Settings {
             close_to_tray: false,
             command_history_enabled: true,
             terminal_close_command: String::new(),
+            terminal_font_family: String::new(),
+            terminal_font_size: 13,
         }
     }
 }
@@ -313,6 +322,10 @@ impl ApprovalMode {
 /// serde 默认值：旧配置无 autoSwitchAiWorkdir 字段时按开启处理（默认开启）。
 fn default_true() -> bool {
     true
+}
+
+fn default_terminal_font_size() -> u32 {
+    13
 }
 
 impl AiMode {
@@ -2057,6 +2070,13 @@ impl Store {
         // 输入模式空列表兜底：至少保留文本（前端已拦，防御其他调用方）
         if settings.llm.input_modes.is_empty() {
             settings.llm.input_modes = vec![InputMode::Text];
+        }
+        settings.terminal_font_family = settings.terminal_font_family.trim().to_string();
+        if settings.terminal_font_family.chars().count() > 200 {
+            return Err("终端字体名称过长（最多 200 字符）".to_string());
+        }
+        if !(8..=32).contains(&settings.terminal_font_size) {
+            return Err("终端字体大小须在 8–32 之间".to_string());
         }
         self.with_state(|s| {
             // 先播种（失败 → 闭包返回 Err，s.settings 与播种记录均未变更，整体回滚）
@@ -4286,6 +4306,8 @@ mod tests {
                 close_to_tray: false,
                 command_history_enabled: true,
                 terminal_close_command: String::new(),
+                terminal_font_family: String::new(),
+                terminal_font_size: 13,
             },
             credentials: vec![
                 Credential {
@@ -7423,6 +7445,8 @@ mod tests {
                     close_to_tray: false,
                     command_history_enabled: true,
                     terminal_close_command: String::new(),
+                    terminal_font_family: String::new(),
+                    terminal_font_size: 13,
                 },
                 Some("sk-test-key"),
                 None,
@@ -7625,6 +7649,8 @@ mod tests {
                     close_to_tray: false,
                     command_history_enabled: true,
                     terminal_close_command: String::new(),
+                    terminal_font_family: String::new(),
+                    terminal_font_size: 13,
                 },
                 None,
                 Some("bsk-1"),
@@ -8826,6 +8852,49 @@ mod tests {
             reloaded.settings().terminal_close_command.is_empty(),
             "旧配置无 terminalCloseCommand 字段默认空串"
         );
+    }
+
+    /// 终端字体/字号：默认空串与 13；设置后持久化回读；旧配置缺字段走默认值；非法字号拒绝。
+    #[test]
+    fn terminal_font_defaults_and_validation() {
+        let config = temp_config_dir("terminal-font");
+        let store = test_store(config.clone());
+        assert!(store.settings().terminal_font_family.is_empty());
+        assert_eq!(store.settings().terminal_font_size, 13);
+
+        let mut settings = store.settings().clone();
+        settings.terminal_font_family = "  JetBrains Mono, Consolas  ".to_string();
+        settings.terminal_font_size = 15;
+        store.save_settings(settings, None, None).unwrap();
+        assert_eq!(store.settings().terminal_font_family, "JetBrains Mono, Consolas");
+        assert_eq!(
+            test_store(config.clone()).settings().terminal_font_size,
+            15
+        );
+
+        let mut bad = store.settings().clone();
+        bad.terminal_font_size = 7;
+        assert!(store.save_settings(bad, None, None).is_err());
+        let mut bad2 = store.settings().clone();
+        bad2.terminal_font_size = 40;
+        assert!(store.save_settings(bad2, None, None).is_err());
+
+        let state_path = config.join(STATE_FILE);
+        let raw = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let obj = value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("settings")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        obj.remove("terminalFontFamily");
+        obj.remove("terminalFontSize");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let reloaded = test_store(config);
+        assert!(reloaded.settings().terminal_font_family.is_empty());
+        assert_eq!(reloaded.settings().terminal_font_size, 13);
     }
 
     /// 「最近打开」MRU：重复打开置顶去重、超上限截断、删除项目级联清理、持久化可重读，

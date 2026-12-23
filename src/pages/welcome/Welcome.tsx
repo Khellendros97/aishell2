@@ -71,6 +71,7 @@ const EMPTY_STATE: AppState = {
     notifyAi: true,
     notifyLongTasks: true,
     autoRecordTerminal: false, commandHistoryEnabled: true, terminalCloseCommand: '', sidebarDefault: 'explorer',
+    terminalFontFamily: '', terminalFontSize: 13,
     fileOpenMode: 'editor-first',
     closeToTray: false,
   },

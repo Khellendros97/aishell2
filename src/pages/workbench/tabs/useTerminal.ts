@@ -68,6 +68,9 @@ import {
 } from '../../../stores/workbench';
 
 /* ---------- 终端配色：暗 / 亮两套（background 与 workbench.css --term-bg 一致） ---------- */
+export const DEFAULT_TERMINAL_FONT_FAMILY = '"Cascadia Code", Consolas, "Courier New", monospace';
+export const DEFAULT_TERMINAL_FONT_SIZE = 13;
+
 const TERM_THEMES: Record<'dark' | 'light', ITheme> = {
   dark: {
     background: '#0d1117', foreground: '#e6edf3', cursor: '#4f8ef7',
@@ -105,6 +108,8 @@ onThemeChange((t) => { liveTerms.forEach((s) => { s.applyTheme(t); }); });
    自动录制只影响此后新建的会话；命令历史开关在下一次记录/补全查询时生效。 */
 let autoRecordTerminal = false;
 let commandHistoryEnabled = true;
+let terminalFontFamily = DEFAULT_TERMINAL_FONT_FAMILY;
+let terminalFontSize = DEFAULT_TERMINAL_FONT_SIZE;
 let terminalSettingsLoaded = false;
 let terminalSettingsLoading: Promise<void> | null = null;
 
@@ -113,6 +118,9 @@ async function refreshTerminalSettings(): Promise<void> {
     const s = await getState();
     autoRecordTerminal = s.settings.autoRecordTerminal ?? false;
     commandHistoryEnabled = s.settings.commandHistoryEnabled ?? true;
+    terminalFontFamily = (s.settings.terminalFontFamily ?? '').trim() || DEFAULT_TERMINAL_FONT_FAMILY;
+    const fs = s.settings.terminalFontSize ?? DEFAULT_TERMINAL_FONT_SIZE;
+    terminalFontSize = fs >= 8 && fs <= 32 ? fs : DEFAULT_TERMINAL_FONT_SIZE;
     terminalSettingsLoaded = true;
   } catch { /* 后端未就绪：自动录制保持关闭，历史功能沿用上次值 */ }
 }
@@ -123,7 +131,13 @@ function ensureTerminalSettingsLoaded(): Promise<void> {
   return terminalSettingsLoading;
 }
 
-window.addEventListener('aishell:data-changed', () => { terminalSettingsLoaded = false; });
+window.addEventListener('aishell:data-changed', () => {
+  terminalSettingsLoaded = false;
+  /* 设置页保存字体/字号后立即应用到全部存活终端（未变项内部跳过） */
+  void ensureTerminalSettingsLoaded().then(() => {
+    liveTerms.forEach((s) => s.applyFont(terminalFontFamily, terminalFontSize));
+  });
+});
 
 /** 历史命令：一条已结算命令及其输出（纯文本，剥除 ANSI）。 */
 interface TermBlock {
@@ -367,8 +381,8 @@ class TermSession {
     };
 
     this.term = new Terminal({
-      fontFamily: '"Cascadia Code", Consolas, "Courier New", monospace',
-      fontSize: 13,
+      fontFamily: terminalFontFamily,
+      fontSize: terminalFontSize,
       cursorBlink: true,
       scrollback: 5000,
       /* addon-search 的「全部匹配高亮」用 registerDecoration（xterm proposed API）：
@@ -392,6 +406,9 @@ class TermSession {
     this.term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, (params) => this.answerDecrqm(params, true));
     this.term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, (params) => this.answerDecrqm(params, false));
     this.term.open(this.host);
+    void ensureTerminalSettingsLoaded().then(() => {
+      if (liveTerms.has(this)) this.applyFont(terminalFontFamily, terminalFontSize);
+    });
     this.completion = new TerminalHistoryCompletion(this.host, this.term, {
       getDraft: () => this.typedBuf,
       getPromptText: () => this.currentBufferLine(),
@@ -933,6 +950,13 @@ class TermSession {
   applyTheme(theme: 'dark' | 'light'): void {
     this.term.options.theme = TERM_THEMES[theme];
     this.scheduleHighlightRefresh();
+  }
+
+  applyFont(fontFamily: string, fontSize: number): void {
+    if (this.term.options.fontFamily === fontFamily && this.term.options.fontSize === fontSize) return;
+    this.term.options.fontFamily = fontFamily;
+    this.term.options.fontSize = fontSize;
+    this.fitTerm();
   }
 
   private highlightCursorLine(previous: boolean): void {

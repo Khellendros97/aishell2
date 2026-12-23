@@ -58,6 +58,8 @@ interface SysFields {
   autoRecordTerminal: boolean;
   commandHistoryEnabled: boolean;
   terminalCloseCommand: string;
+  terminalFontFamily: string;
+  terminalFontSize: string;
   fileOpenMode: AppSettings['fileOpenMode'];
   closeToTray: boolean;
 }
@@ -70,6 +72,7 @@ const EMPTY_FIELDS: SysFields = {
   sidebarDefault: 'explorer',
   tunnelAutoStart: true, notifyAi: true, notifyLongTasks: true, autoRecordTerminal: false,
   commandHistoryEnabled: true, terminalCloseCommand: '',
+  terminalFontFamily: '', terminalFontSize: '13',
   fileOpenMode: 'editor-first', closeToTray: false,
 };
 
@@ -175,6 +178,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
   const dbRef = useRef<AppState | null>(null);
   const workspaceRef = useRef<HTMLInputElement>(null);
   const mcpPortRef = useRef<HTMLInputElement>(null);
+  const terminalFontSizeRef = useRef<HTMLInputElement>(null);
 
   const [fields, setFields] = useState<SysFields>(EMPTY_FIELDS);
   const [appState, setAppState] = useState<AppState | null>(null);
@@ -229,6 +233,8 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       autoRecordTerminal: s.settings.autoRecordTerminal ?? false,
       commandHistoryEnabled: s.settings.commandHistoryEnabled ?? true,
       terminalCloseCommand: s.settings.terminalCloseCommand ?? '',
+      terminalFontFamily: s.settings.terminalFontFamily ?? '',
+      terminalFontSize: String(s.settings.terminalFontSize ?? 13),
       fileOpenMode: s.settings.fileOpenMode ?? 'editor-first',
       closeToTray: s.settings.closeToTray ?? false,
     });
@@ -316,6 +322,13 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       mcpPortRef.current?.focus();
       return;
     }
+    const terminalFontSize = Number(fields.terminalFontSize.trim());
+    if (!Number.isInteger(terminalFontSize) || terminalFontSize < 8 || terminalFontSize > 32) {
+      toast('终端字体大小须为 8–32 之间的整数', 'error');
+      setPage('appearance');
+      terminalFontSizeRef.current?.focus();
+      return;
+    }
     const llm: LlmConfig = {
       modelId: fields.modelId.trim(),
       baseUrl: fields.baseUrl.trim(),
@@ -339,6 +352,8 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       autoRecordTerminal: fields.autoRecordTerminal,
       commandHistoryEnabled: fields.commandHistoryEnabled,
       terminalCloseCommand: fields.terminalCloseCommand.trim(),
+      terminalFontFamily: fields.terminalFontFamily.trim(),
+      terminalFontSize,
       fileOpenMode: fields.fileOpenMode,
       closeToTray: fields.closeToTray,
     };
@@ -390,6 +405,43 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
                 <option value="light">亮色</option>
               </select>
               <div className="hint">选择后立即生效；顶栏 ☀/☾ 按钮亦可快捷切换</div>
+            </div>
+            <div className="field">
+              <label>终端字体</label>
+              <input
+                id="f-terminal-font-family"
+                className="input mono"
+                list="terminal-font-presets"
+                placeholder='"Cascadia Code", Consolas, "Courier New", monospace'
+                value={fields.terminalFontFamily}
+                onChange={(e) => { const v = e.currentTarget.value; setFields((f) => ({ ...f, terminalFontFamily: v })); }}
+              />
+              <datalist id="terminal-font-presets">
+                <option value="Cascadia Code" />
+                <option value="JetBrains Mono" />
+                <option value="Fira Code" />
+                <option value="Source Code Pro" />
+                <option value="Consolas" />
+                <option value="DejaVu Sans Mono" />
+                <option value="Courier New" />
+              </datalist>
+              <div className="hint">可下拉选择或手动输入等宽字体（可写多个回退字体），留空使用默认字体；保存后所有已打开及新建终端立即生效</div>
+            </div>
+            <div className="field">
+              <label>终端字体大小</label>
+              <input
+                id="f-terminal-font-size"
+                ref={terminalFontSizeRef}
+                type="number"
+                className="input"
+                style={{ maxWidth: 160 }}
+                min={8}
+                max={32}
+                step={1}
+                value={fields.terminalFontSize}
+                onChange={(e) => { const v = e.currentTarget.value; setFields((f) => ({ ...f, terminalFontSize: v })); }}
+              />
+              <div className="hint">单位 px，范围 8–32（默认 13）；保存后所有已打开及新建终端立即生效</div>
             </div>
             <div className="field">
               <label>服务器紧凑布局</label>
