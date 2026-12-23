@@ -44,9 +44,25 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import '@xterm/xterm/css/xterm.css';
 
 import {
-  SSH_AUTH_FAILED_PREFIX, SSH_NEED_DEPLOY_KEY_PREFIX, commandHistoryRecord, getState, onTermData, onTermExit, openDialog,
-  saveDialog, sshDeployPublicKey, termClose, termCreate, termExport, termInput, termRecordStart,
-  termRecordStop, termResize, timelineBindServer, timelineReport,
+  SSH_AUTH_FAILED_PREFIX,
+  SSH_NEED_DEPLOY_KEY_PREFIX,
+  commandHistoryRecord,
+  getState,
+  onTermData,
+  onTermExit,
+  openDialog,
+  saveDialog,
+  sftpHome,
+  sshDeployPublicKey,
+  termClose,
+  termCreate,
+  termExport,
+  termInput,
+  termRecordStart,
+  termRecordStop,
+  termResize,
+  timelineBindServer,
+  timelineReport,
   upsertProject,
 } from '../../../api';
 import type { TermKind } from '../../../api';
@@ -178,6 +194,80 @@ function stripAnsi(s: string): string {
 function cleanCopiedText(s: string): string {
   return stripAnsi(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }
+
+/** 解析单条简单 cd 命令的目标目录：排除复合命令/变量展开/glob，无法确定时返回 undefined 不瞎猜 */
+function parseCdTarget(command: string): string | undefined {
+  const raw = command.trim();
+  if (!raw || /[\r\n]/.test(raw)) return undefined;
+  if (raw !== 'cd' && !/^cd\s/.test(raw)) return undefined;
+  if (/;|&&|\|\||[|><`$*?]/.test(raw)) return undefined;
+  let rest = raw.slice(2).trim();
+  if (rest.startsWith('--')) rest = rest.slice(2).trim();
+  if (!rest) return '~';
+  let out = '';
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      let closed = false;
+      for (; i < rest.length; i++) {
+        if (rest[i] === quote) { closed = true; break; }
+        if (quote === '"' && rest[i] === '\\' && i + 1 < rest.length) {
+          i++;
+          out += rest[i];
+        } else {
+          out += rest[i];
+        }
+      }
+      if (!closed) return undefined;
+    } else if (ch === '\\' && i + 1 < rest.length) {
+      i++;
+      out += rest[i];
+    } else {
+      out += ch;
+    }
+  }
+  return out || undefined;
+}
+
+/** POSIX 路径拼接与规范化（处理绝对/相对路径、. 与 ..、多余斜杠） */
+function resolvePosixCwd(base: string, target: string): string {
+  const raw = target.startsWith('/') ? target : `${base.replace(/\/+$/, '')}/${target}`;
+  const parts: string[] = [];
+  for (const seg of raw.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return '/' + parts.join('/');
+}
+
+/** 解析 OSC 7 报告的 cwd（形如 file://host/path 或纯 /path），非法格式返回 null */
+function parseOsc7Cwd(data: string): string | null {
+  let p = '';
+  if (data.startsWith('file://')) {
+    const slash = data.indexOf('/', 7);
+    if (slash < 0) return null;
+    p = data.slice(slash);
+  } else if (data.startsWith('/')) {
+    p = data;
+  } else {
+    return null;
+  }
+  try { p = decodeURIComponent(p); } catch { /* 含未转义百分号时按原文使用 */ }
+  p = p.replace(/\/+$/, '');
+  if (!p.startsWith('/') || /[\x00-\x1f]/.test(p) || p.length > 2048) return null;
+  return p || '/';
+}
+
+/** 从常见默认窗口标题 user@host: /abs/path 提取绝对路径（无此格式返回 null） */
+function parseTitleCwd(title: string): string | null {
+  const m = title.match(/^[\w.-]+@[\w.-]+:\s*(\/\S.*?)\s*$/);
+  if (!m) return null;
+  return parseOsc7Cwd(m[1]);
+}
+
 
 /**
  * zsh 默认提示符行（macOS：`user@host 路径 % [命令回显]`）判定。
@@ -332,6 +422,14 @@ class TermSession {
   private searchCaseSensitive = false;
   /** addon-search 结果计数（仅在带 decorations 搜索时回调） */
   private searchSub: { dispose(): void } | null = null;
+  /** SSH 远端当前目录最佳估算（OSC 7 / 窗口标题 / cd 命令跟踪共同维护；null 表示未获知，回退家目录） */
+  private trackedCwd: string | null = null;
+  /** 上一次所在目录（OLDPWD，供 cd - 使用） */
+  private prevCwd: string | null = null;
+  /** 远端家目录缓存 Promise（首次遇到 ~ 或相对路径 cd 时才解析，避免额外连接开销） */
+  private homeDirCache: Promise<string> | null = null;
+  /** cd 解析串行队列：确保异步获取 home 时多步 cd 仍按执行先后应用 */
+  private cwdTrackChain: Promise<void> = Promise.resolve();
   /** 全局历史补全（每会话独立）；CSI 行编辑/反向搜索后暂停到下一次结算。 */
   private readonly completion: TerminalHistoryCompletion;
   private completionEligible = true;
@@ -430,9 +528,9 @@ class TermSession {
       this.term.onResize(() => this.scheduleHighlightRefresh());
     }
 
-    /* 自定义右键菜单（原生菜单已全局禁用）：添加到对话 / 打开文件管理器 / 复制 / 粘贴 / 重连。
+    /* 自定义右键菜单（原生菜单已全局禁用）：添加到对话 / 文件传输 / 复制 / 粘贴 / 重连。
        添加到对话 = 把该终端对应引用加入 AI 输入框（SSH → @remote:服务器名称，本地 → @local）；
-       「打开文件管理器」仅 SSH 终端显示 = 新开该服务器的 SFTP 标签。 */
+       「文件传输」仅 SSH 终端显示 = 新开该服务器的 SFTP 标签并定位到终端当前目录。 */
     this.host.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -446,7 +544,7 @@ class TermSession {
       if (data.kind === 'ssh' && data.serverId) {
         const serverId = data.serverId;
         items.push(
-          { label: '打开文件管理器', iconName: 'folder', action: () => this.openSftpForServer(serverId) },
+          { label: '文件传输', iconName: 'folder', action: () => this.openSftpForServer(serverId) },
           'sep',
         );
       }
@@ -462,6 +560,21 @@ class TermSession {
       );
       showContextMenu(e.clientX, e.clientY, items);
     });
+    /* SSH 当前目录被动感知：OSC 7（shell 主动上报）与默认窗口标题（user@host: /path）零干扰补充 cd 跟踪；
+       退订函数放入 unlisteners 随 destroy 一并释放 */
+    if ((this.tab.data as { kind?: string }).kind === 'ssh') {
+      const osc7 = this.term.parser.registerOscHandler(7, (data) => {
+        const p = parseOsc7Cwd(data);
+        if (p) this.trackedCwd = p;
+        return true;
+      });
+      this.unlisteners.push(() => { try { osc7.dispose(); } catch { /* 忽略 */ } });
+      const titleSub = this.term.onTitleChange((title) => {
+        const p = parseTitleCwd(title);
+        if (p) this.trackedCwd = p;
+      });
+      this.unlisteners.push(() => { try { titleSub.dispose(); } catch { /* 忽略 */ } });
+    }
     /* 中键快捷复制/粘贴；终端应用启用鼠标追踪时交还给应用（vim/tmux 等）。 */
     this.host.addEventListener('mousedown', (e) => {
       if (e.button !== 1 || this.term.modes.mouseTrackingMode !== 'none') return;
@@ -615,18 +728,56 @@ class TermSession {
   }
 
   /** 打开该服务器的 SFTP 文件管理器（每次新开标签，与服务器卡片的多开语义一致；
-      标题优先取最新服务器名，后端状态不可用时回退终端标题） */
+      标题优先取最新服务器名，后端状态不可用时回退终端标题）；
+      右键「文件传输」同时把已跟踪到的终端当前目录传给 SFTP，由 SFTP 校验存在性后定位 */
   private openSftpForServer(serverId: string): void {
     void (async () => {
+      await this.cwdTrackChain.catch(() => {});
+      const initialCwd = this.trackedCwd && this.trackedCwd.startsWith('/') ? this.trackedCwd : undefined;
       const name = (await getState().catch(() => null))
         ?.servers.find((s) => s.id === serverId)?.name ?? this.tabTitle;
       useWorkbench.getState().openTab({
         id: `sftp:${serverId}:${uid('tab')}`,
         type: 'sftp',
         title: `SFTP ${name}`,
-        data: { serverId },
+        data: initialCwd ? { serverId, cwd: initialCwd } : { serverId },
       });
     })();
+  }
+
+  private ensureHomeDir(serverId: string): Promise<string> {
+    if (!this.homeDirCache) {
+      this.homeDirCache = sftpHome(serverId).catch(() => {
+        // 查询失败不缓存失败结果，下次再试；本次回退 '/' 兜底不阻断串行链
+        this.homeDirCache = null;
+        return '/';
+      });
+    }
+    return this.homeDirCache;
+  }
+
+  /** 跟踪已提交的 cd 命令更新远端 cwd 估算（仅处理简单单条 cd，复杂命令跳过由 OSC 7 / 标题兜底） */
+  private trackSshCwdCommand(command: string): void {
+    const data = this.tab.data as { kind?: string; serverId?: string };
+    if (data.kind !== 'ssh' || !data.serverId) return;
+    const target = parseCdTarget(command);
+    if (target === undefined) return;
+    const serverId = data.serverId;
+    this.cwdTrackChain = this.cwdTrackChain.then(async () => {
+      if (target === '-') {
+        if (this.prevCwd) {
+          const cur = this.trackedCwd;
+          this.trackedCwd = this.prevCwd;
+          if (cur) this.prevCwd = cur;
+        }
+        return;
+      }
+      const home = await this.ensureHomeDir(serverId);
+      const base = this.trackedCwd ?? home;
+      const next = target === '~' ? home : target.startsWith('~/') ? resolvePosixCwd(home, target.slice(2)) : resolvePosixCwd(base, target);
+      this.prevCwd = this.trackedCwd ?? base;
+      this.trackedCwd = next;
+    }).catch(() => {});
   }
 
   /* ---------- 终端搜索（xterm addon-search；Ctrl+F / 右键「查找…」） ----------
@@ -918,6 +1069,7 @@ class TermSession {
       reported: false,
     });
     this.lastCommand = name;
+    this.trackSshCwdCommand(name);
     this.updateInfo();
     this.renderDrawer();
   }

@@ -329,14 +329,30 @@ function focusAfterRefresh(st: SftpTabState, path: string): void {
   void loadDir(st);
 }
 
-/** 打开标签先解析远端 home:成功则初始定位 home,失败回退 '/' 并 toast(home 语义仍可用) */
-async function initHome(st: SftpTabState): Promise<void> {
+/** 打开标签先解析远端 home;若调用方传入 initialCwd(SSH 终端右键「文件传输」带过来的当前目录估算),
+    先直接尝试列出该目录,成功则落在该目录,不存在/无权限时提示并静默回退 home(不弹红色错误)。 */
+async function initHome(st: SftpTabState, initialCwd = ''): Promise<void> {
   try {
     st.home = await sftpHome(st.serverId);
-    st.cwd = st.home;
   } catch (err) {
     toast(String(err), 'error');
   }
+  if (initialCwd.startsWith('/')) {
+    try {
+      const entries = await sftpList(st.serverId, initialCwd);
+      st.cwd = initialCwd;
+      st.entries = entries;
+      st.loading = false;
+      st.error = '';
+      recordHistory(st.serverId, st.cwd);
+      renderView(st);
+      applyFocus(st);
+      return;
+    } catch {
+      toast(`终端目录 ${initialCwd} 无法打开，已回退到家目录`, 'info');
+    }
+  }
+  st.cwd = st.home || '/';
   void loadDir(st);
 }
 
@@ -1850,7 +1866,7 @@ export function SftpTab({ tab, active: _active }: TabProps): JSX.Element {
     });
     bindDrop(root, st);
     bindRootContextMenu(root, st);
-    void initHome(st);
+    void initHome(st, typeof tab.data.cwd === 'string' ? tab.data.cwd.trim() : '');
 
     /* 焦点语义:面板外按下鼠标 = 失焦并清空选中(与本地文件管理器对称,防跨面板误操作)。
        只摘 .sel 类不 renderView:右键菜单项点击也在面板外,重渲会把菜单动作捕获的
