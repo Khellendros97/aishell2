@@ -1033,6 +1033,11 @@ function ServersPanelBody(): JSX.Element {
                       <span className="wbs-server-name" title={s.name}>{s.name}</span>
                       <span className="wbs-server-addr mono">{s.host}:{s.port}</span>
                     </span>
+                    {/* 置顶按钮：右上角常驻显示（紧凑模式折叠态同样显示） */}
+                    <button className={s.pinned ? "icon-btn wbs-pin pinned-on" : "icon-btn wbs-pin"} title={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-label={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-pressed={s.pinned}
+                      onClick={(e) => { e.stopPropagation(); togglePin(s); }}>
+                      <Icon name="pin" />
+                    </button>
                     {expanded ? (
                       <>
                         <button className="icon-btn wbs-edit" title="编辑服务器配置" aria-label="编辑服务器配置"
@@ -1082,10 +1087,6 @@ function ServersPanelBody(): JSX.Element {
                         </button>
                         <button className="icon-btn wbs-sftp" title="SFTP 文件管理" aria-label="SFTP 文件管理" onClick={(e) => { e.stopPropagation(); openSftp(s); }}>
                           <Icon name="folder" />
-                        </button>
-                        <button className={s.pinned ? "icon-btn pinned-on" : "icon-btn"} title={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-label={s.pinned ? "取消置顶服务器" : "置顶服务器"} aria-pressed={s.pinned}
-                          onClick={(e) => { e.stopPropagation(); togglePin(s); }}>
-                          <Icon name="pin" />
                         </button>
                         {/* 「更多」下拉菜单:MCP 接入 / 数据库连接 / SSH跳转设置(非常用操作收纳进下拉)。
                             服务器已锁定(不允许 AI 访问)时 MCP 入口禁用(后端亦强制拒绝)。 */}
