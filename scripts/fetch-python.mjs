@@ -12,7 +12,7 @@
  *   （硬编码值取自 https://www.python.org/downloads/release/python-31315/ 官方 Files 表格；
  *   升级版本时同步更新 PY_VERSION 与 PY_SHA256 两个常量）。
  * 强制更新：node scripts/fetch-python.mjs --force。
- * 不依赖 Git Bash：下载走 Node fetch，解压走系统 PowerShell Expand-Archive。
+ * 不依赖 Git Bash：下载走 Node fetch，解压走 .NET ZipFile。
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -112,14 +112,15 @@ writeFileSync(zipPath, buf);
 try {
   rmSync(DEST, { recursive: true, force: true });
   mkdirSync(DEST, { recursive: true });
-  // 用 PowerShell Expand-Archive 解压：不能用 tar——npm 脚本常跑在 Git Bash 里，
-  // PATH 上的 GNU tar 会把 "C:" 盘符当远程主机名（"Cannot connect to C"），
-  // 而 System32 bsdtar 与 GNU tar 参数又不兼容；Expand-Archive 在 Win10+ 恒可用
+  // 用 .NET ZipFile 双参数重载解压，不走 Expand-Archive：CI windows-latest 上 PS5.1 会误载
+  // PS7 的 Microsoft.PowerShell.Archive 模块导致重载解析失败；也不用 tar——Git Bash 下
+  // GNU tar 会把 "C:" 盘符当远程主机名（"Cannot connect to C"）。DEST 已清空，无需覆盖标志。
   console.log(`==> 解压到 ${DEST}`);
+  const psq = (s) => s.replace(/'/g, "''");
   execFileSync(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'Expand-Archive',
-      '-LiteralPath', zipPath, '-DestinationPath', DEST, '-Force'],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${psq(zipPath)}', '${psq(DEST)}')`],
     { stdio: 'inherit' },
   );
   // 删除 python313._pth：embeddable 默认隔离模式会忽略 PYTHONPATH，py 工具的

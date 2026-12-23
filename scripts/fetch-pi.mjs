@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 拉取 pi (earendil-works/pi) 分发版到 src-tauri/resources/pi/。
- * 按当前平台自动选资产（见 TARGETS）：Windows 是 .zip（PowerShell Expand-Archive 解压），
+ * 按当前平台自动选资产（见 TARGETS）：Windows 是 .zip（.NET ZipFile 解压），
  * macOS/Linux 是 .tar.gz（系统 tar 解压）；二进制名 Windows 为 pi.exe，其余为 pi。
  * 构建前门（tauri.conf.json beforeBuildCommand 调用）：
  * - 二进制已存在时跳过（幂等，本机构建零开销）；
@@ -91,13 +91,17 @@ try {
   writeFileSync(pkgPath, Buffer.from(await dl.arrayBuffer()));
 
   if (isZip) {
-    console.log('==> 解压（PowerShell Expand-Archive）...');
+    // 直接调 .NET ZipFile 解压而不走 Expand-Archive：CI windows-latest 上 PowerShell 5.1
+    // 会经 PSModulePath 误载 PS7 的 Microsoft.PowerShell.Archive 模块，报
+    // ExtractToDirectory 无 3 参数重载而失败；ZipFile 双参数重载在 .NET 4.5+/5+ 均一致。
+    console.log('==> 解压（.NET ZipFile）...');
+    const psq = (s) => s.replace(/'/g, "''");
     const r = spawnSync('powershell', [
       '-NoProfile',
       '-Command',
-      `Expand-Archive -Force -LiteralPath '${pkgPath}' -DestinationPath '${tmpDir}'`,
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${psq(pkgPath)}', '${psq(tmpDir)}')`,
     ], { stdio: 'inherit' });
-    if (r.status !== 0) fail('解压失败（PowerShell Expand-Archive）');
+    if (r.status !== 0) fail('解压失败（.NET ZipFile）');
   } else {
     console.log('==> 解压（tar）...');
     const r = spawnSync('tar', ['-xzf', pkgPath, '-C', tmpDir], { stdio: 'inherit' });
