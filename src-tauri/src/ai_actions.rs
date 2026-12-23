@@ -418,6 +418,7 @@ impl AiActions {
         let sftp = self.ssh.open_sftp(server_id).await?;
         // 进度：整个批次共用一个任务槽（ai-up-*），逐字节/逐文件经 sftp:progress 上前端底栏
         let task_id = crate::sftp::transfer_task_id("ai-up");
+        let (cancel_flag, _cancel_guard) = crate::sftp::register_transfer_cancel(&task_id);
         let progress_emit = self.sftp_progress_emitter();
         let progress = progress_emit.as_ref().map(|emit| {
             crate::sftp::progress_event_cb(
@@ -432,17 +433,42 @@ impl AiActions {
             )
         });
         let mut failures = Vec::new();
+        let mut completed = 0usize;
         for (index, item) in items.iter().enumerate() {
-            if let Err(error) = crate::sftp::upload_one(&sftp, &resolved[index], &remote_dirs[index], item.overwrite, progress.as_deref()).await {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Err(error) = crate::sftp::upload_one(
+                &sftp,
+                &resolved[index],
+                &remote_dirs[index],
+                item.overwrite,
+                progress.as_deref(),
+                Some(cancel_flag.as_ref()),
+            )
+            .await
+            {
+                if crate::sftp::is_transfer_cancelled(&error) {
+                    break;
+                }
                 failures.push(format!("第 {} 项失败：{}", index + 1, error));
+            } else {
+                completed += 1;
             }
         }
+        let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(emit) = &progress_emit {
             emit(crate::sftp::progress_done_event(
                 task_id,
                 server_id.to_string(),
                 "upload",
-                failures.is_empty(),
+                !cancelled && failures.is_empty(),
+            ));
+        }
+        if cancelled {
+            return Err(format!(
+                "用户已取消本次上传，已完成 {completed}/{} 项，剩余项未执行",
+                items.len()
             ));
         }
         let succeeded = items.len() - failures.len();
@@ -511,6 +537,7 @@ impl AiActions {
         let sftp = self.ssh.open_sftp(server_id).await?;
         // 进度：整个批次共用一个任务槽（ai-down-*），逐字节/逐文件经 sftp:progress 上前端底栏
         let task_id = crate::sftp::transfer_task_id("ai-down");
+        let (cancel_flag, _cancel_guard) = crate::sftp::register_transfer_cancel(&task_id);
         let progress_emit = self.sftp_progress_emitter();
         let progress = progress_emit.as_ref().map(|emit| {
             crate::sftp::progress_event_cb(
@@ -525,17 +552,41 @@ impl AiActions {
             )
         });
         let mut failures = Vec::new();
+        let mut completed = 0usize;
         for (index, _item) in items.iter().enumerate() {
-            if let Err(error) = crate::sftp::download_one(&sftp, &remote_paths[index], &dirs[index], progress.as_deref()).await {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Err(error) = crate::sftp::download_one(
+                &sftp,
+                &remote_paths[index],
+                &dirs[index],
+                progress.as_deref(),
+                Some(cancel_flag.as_ref()),
+            )
+            .await
+            {
+                if crate::sftp::is_transfer_cancelled(&error) {
+                    break;
+                }
                 failures.push(format!("第 {} 项失败：{}", index + 1, error));
+            } else {
+                completed += 1;
             }
         }
+        let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(emit) = &progress_emit {
             emit(crate::sftp::progress_done_event(
                 task_id,
                 server_id.to_string(),
                 "download",
-                failures.is_empty(),
+                !cancelled && failures.is_empty(),
+            ));
+        }
+        if cancelled {
+            return Err(format!(
+                "用户已取消本次下载，已完成 {completed}/{} 项，剩余项未执行",
+                items.len()
             ));
         }
         let succeeded = items.len() - failures.len();

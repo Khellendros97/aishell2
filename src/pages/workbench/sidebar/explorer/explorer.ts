@@ -32,7 +32,7 @@
 import { icon } from '../../../../icons';
 import {
   fsCopy, fsCreate, fsDelete, fsIsText, fsMove, fsOpenDefault, fsReveal, fsStat,
-  sftpDelete, sftpDownload, sftpUpload,
+  isTransferCancelledError, sftpDelete, sftpDownload, sftpUpload,
 } from '../../../../api';
 import type { FsStat } from '../../../../types';
 import {
@@ -317,6 +317,7 @@ async function pasteInto(targetDir: TreeNode): Promise<void> {
       await refreshDir(targetDir);
       toast('粘贴成功', 'success');
     } catch (err) {
+      if (isTransferCancelledError(err)) { await refreshDir(targetDir); toast('已取消下载（远端源未删除）', 'info'); return; }
       toast(String(err), 'error');
     }
     return;
@@ -523,7 +524,7 @@ function sftpUploadItems(path: string, name: string): CtxItem[] {
           toast(`已上传 ${name}`, 'success');
           api?.focus?.(landed); // 刷新 SFTP 面板并聚焦落地文件
         })
-        .catch((err: unknown) => toast(String(err), 'error'));
+        .catch((err: unknown) => { if (isTransferCancelledError(err)) toast('已取消上传', 'info'); else toast(String(err), 'error'); });
     },
   }];
 }

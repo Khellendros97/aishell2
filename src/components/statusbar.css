@@ -125,3 +125,10 @@
 }
 .wb-progress-label { color: var(--text-0); font-weight: 600; flex: none; }
 .wb-progress-detail { color: var(--text-2); min-width: 0; }
+
+/* 底栏任务上的取消按钮（云备份 / SFTP 上传下载共用；覆盖 .icon-btn 默认 28px 尺寸以适配 18px 进度条） */
+.wb-progress-task .wb-progress-cancel {
+  width: 16px; height: 16px; padding: 0; margin-left: auto; border-radius: 50%;
+  font-size: 12px; color: var(--text-2);
+}
+.wb-progress-task .wb-progress-cancel:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-0); }

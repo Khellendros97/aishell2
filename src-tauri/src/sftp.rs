@@ -5,9 +5,10 @@
 //! FsEntry / FsStat 复用 fsops 同名结构（serde camelCase，与 src/types.ts 对齐）；
 //! 权限修改（chmod）不提供后端命令，由前端经迷你终端 autoRun 执行（见 mini-term.ts 契约）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
@@ -250,6 +251,7 @@ pub async fn sftp_upload(
     };
     let sftp = ssh.inner().open_sftp(&server_id).await?;
     let task_id = transfer_task_id("up");
+    let (cancel_flag, _cancel_guard) = register_transfer_cancel(&task_id);
     let files_done = Arc::new(AtomicU64::new(0));
     let cb = progress_event_cb(&task_id, &server_id, "upload", Arc::clone(&files_done), {
         let app = app.clone();
@@ -257,7 +259,15 @@ pub async fn sftp_upload(
             let _ = app.emit("sftp:progress", p);
         }
     });
-    let result = upload_one(&sftp, Path::new(&local_path), &target, false, Some(cb.as_ref())).await;
+    let result = upload_one(
+        &sftp,
+        Path::new(&local_path),
+        &target,
+        false,
+        Some(cb.as_ref()),
+        Some(cancel_flag.as_ref()),
+    )
+    .await;
     // 时间线：文件上传完成/失败（files_done 计数含目录递归的每个文件）
     {
         let label = ssh
@@ -269,6 +279,7 @@ pub async fn sftp_upload(
                 "上传 {local_path} → {label}:{target}/（落地 {name}，{} 个文件）",
                 files_done.load(Ordering::SeqCst)
             ),
+            Err(e) if is_transfer_cancelled(e) => format!("上传 {local_path} → {label}:{target}/ 已取消"),
             Err(e) => format!("上传 {local_path} → {label}:{target}/ 失败：{e}"),
         };
         ssh.timeline_event(&server_id, "file_upload", summary, None)
@@ -284,6 +295,7 @@ pub async fn sftp_upload(
 /// 递归上传一个本地文件或目录（async 递归需装箱，见 inner），返回落地名称。
 /// overwrite=true 时远端同名直接覆盖（SFTP create 截断语义）；false 时重名自动 `name (1).ext`。
 /// progress 为可选进度回调：目录递归内每个文件均上报（FileDone），文件流式拷贝报 Bytes。
+/// cancel 为可选取消标记：命中后中止并清理当前残文件，返回以「传输已取消」开头的 Err。
 /// pub(crate)：ai_actions 的 AI 上传复用（不改变手动 sftp_upload 语义）。
 pub(crate) async fn upload_one(
     sftp: &SftpSession,
@@ -291,6 +303,7 @@ pub(crate) async fn upload_one(
     remote_dir: &str,
     overwrite: bool,
     progress: Option<&ProgressCb>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     async fn inner(
         sftp: &SftpSession,
@@ -298,7 +311,9 @@ pub(crate) async fn upload_one(
         remote_dir: &str,
         overwrite: bool,
         progress: Option<&ProgressCb>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
+        ensure_not_cancelled(cancel)?;
         let md = std::fs::metadata(local)
             .map_err(|e| format!("读取本地 {} 失败: {e}", local.display()))?;
         let name = local
@@ -318,8 +333,9 @@ pub(crate) async fn upload_one(
             let rd = std::fs::read_dir(local)
                 .map_err(|e| format!("读取本地目录 {} 失败: {e}", local.display()))?;
             for ent in rd {
+                ensure_not_cancelled(cancel)?;
                 let ent = ent.map_err(|e| format!("读取本地目录 {} 失败: {e}", local.display()))?;
-                Box::pin(inner(sftp, &ent.path(), &dir_path, overwrite, progress)).await?;
+                Box::pin(inner(sftp, &ent.path(), &dir_path, overwrite, progress, cancel)).await?;
             }
             Ok(dir_name)
         } else {
@@ -341,6 +357,12 @@ pub(crate) async fn upload_one(
             let mut copied = 0u64;
             let mut buf = vec![0u8; COPY_BUF];
             loop {
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    // 先关闭远端句柄再删除未传完的残文件，避免留下看似已上传的文件
+                    drop(dst);
+                    let _ = sftp.remove_file(file_path.clone()).await;
+                    return Err(TRANSFER_CANCELLED_MSG.to_string());
+                }
                 let n = src
                     .read(&mut buf)
                     .await
@@ -370,7 +392,7 @@ pub(crate) async fn upload_one(
             Ok(file_name)
         }
     }
-    Box::pin(inner(sftp, local, remote_dir, overwrite, progress)).await
+    Box::pin(inner(sftp, local, remote_dir, overwrite, progress, cancel)).await
 }
 
 /// 下载远端文件/目录到本地目录：对称递归，本地重名同样自动 `name (1).ext`。
@@ -392,6 +414,7 @@ pub async fn sftp_download(
         .map_err(|e| format!("创建本地目录 {} 失败: {e}", local.display()))?;
     let sftp = ssh.inner().open_sftp(&server_id).await?;
     let task_id = transfer_task_id("down");
+    let (cancel_flag, _cancel_guard) = register_transfer_cancel(&task_id);
     let files_done = Arc::new(AtomicU64::new(0));
     let cb = progress_event_cb(&task_id, &server_id, "download", Arc::clone(&files_done), {
         let app = app.clone();
@@ -399,7 +422,14 @@ pub async fn sftp_download(
             let _ = app.emit("sftp:progress", p);
         }
     });
-    let result = download_one(&sftp, &remote_path, &local, Some(cb.as_ref())).await;
+    let result = download_one(
+        &sftp,
+        &remote_path,
+        &local,
+        Some(cb.as_ref()),
+        Some(cancel_flag.as_ref()),
+    )
+    .await;
     // 时间线：文件下载完成/失败
     {
         let label = ssh
@@ -411,6 +441,7 @@ pub async fn sftp_download(
                 "下载 {label}:{remote_path} → {path}（{} 个文件）",
                 files_done.load(Ordering::SeqCst)
             ),
+            Err(e) if is_transfer_cancelled(e) => format!("下载 {label}:{remote_path} 已取消"),
             Err(e) => format!("下载 {label}:{remote_path} 失败：{e}"),
         };
         ssh.timeline_event(&server_id, "file_download", summary, None)
@@ -448,7 +479,7 @@ pub async fn sftp_open(
     let dir = std::env::temp_dir().join("aishell-open");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建临时目录 {} 失败: {e}", dir.display()))?;
-    let local = download_one(&sftp, &remote_path, &dir, None).await?;
+    let local = download_one(&sftp, &remote_path, &dir, None, None).await?;
     match action.as_str() {
         "open" => tauri_plugin_opener::open_path(&local, None::<&str>).map_err(|e| {
             format!(
@@ -464,19 +495,23 @@ pub async fn sftp_open(
 
 /// 递归下载一个远端文件或目录（async 递归需装箱，见 inner），返回落地完整路径。
 /// progress 为可选进度回调：目录递归内每个文件均上报（FileDone），文件流式拷贝报 Bytes。
+/// cancel 为可选取消标记：命中后中止并清理当前残文件，返回以「传输已取消」开头的 Err。
 /// pub(crate)：ai_actions 的 AI 下载复用（不改变手动 sftp_download 语义）。
 pub(crate) async fn download_one(
     sftp: &SftpSession,
     remote_path: &str,
     local_dir: &Path,
     progress: Option<&ProgressCb>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     async fn inner(
         sftp: &SftpSession,
         remote_path: &str,
         local_dir: &Path,
         progress: Option<&ProgressCb>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
+        ensure_not_cancelled(cancel)?;
         let md = sftp
             .metadata(remote_path)
             .await
@@ -496,7 +531,8 @@ pub(crate) async fn download_one(
                 .await
                 .map_err(|e| format!("读取远端目录 {remote_path} 失败: {e}"))?;
             for ent in rd {
-                Box::pin(inner(sftp, &ent.path(), &dir_path, progress)).await?;
+                ensure_not_cancelled(cancel)?;
+                Box::pin(inner(sftp, &ent.path(), &dir_path, progress, cancel)).await?;
             }
             Ok(dir_path.to_string_lossy().into_owned())
         } else {
@@ -514,6 +550,12 @@ pub(crate) async fn download_one(
             let mut copied = 0u64;
             let mut buf = vec![0u8; COPY_BUF];
             loop {
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    // 先关闭本地文件句柄再删除未下完的残文件，避免用户误用半截文件
+                    drop(dst);
+                    let _ = tokio::fs::remove_file(&file_path).await;
+                    return Err(TRANSFER_CANCELLED_MSG.to_string());
+                }
                 let n = src
                     .read(&mut buf)
                     .await
@@ -542,7 +584,68 @@ pub(crate) async fn download_one(
             Ok(file_path.to_string_lossy().into_owned())
         }
     }
-    Box::pin(inner(sftp, remote_path, local_dir, progress)).await
+    Box::pin(inner(sftp, remote_path, local_dir, progress, cancel)).await
+}
+
+/// 取消错误统一前缀：前端据此把「用户主动取消」与普通失败区分（不弹红色错误、不误删剪切源）。
+pub(crate) const TRANSFER_CANCELLED_MSG: &str = "传输已取消";
+
+pub(crate) fn is_transfer_cancelled(err: &str) -> bool {
+    err.starts_with(TRANSFER_CANCELLED_MSG)
+}
+
+fn transfer_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static REG: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 取消标记注册守卫：任务结束或提前返回时随 Drop 自动摘除注册，避免泄漏。
+pub(crate) struct TransferCancelGuard {
+    task_id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for TransferCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = transfer_cancels().lock() {
+            if map.get(&self.task_id).is_some_and(|cur| Arc::ptr_eq(cur, &self.flag)) {
+                map.remove(&self.task_id);
+            }
+        }
+    }
+}
+
+/// 为一次传输任务注册取消标记（手动命令与 AI 批量任务共用，task_id 与进度事件一致）。
+pub(crate) fn register_transfer_cancel(task_id: &str) -> (Arc<AtomicBool>, TransferCancelGuard) {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = transfer_cancels().lock() {
+        map.insert(task_id.to_string(), Arc::clone(&flag));
+    }
+    let guard = TransferCancelGuard {
+        task_id: task_id.to_string(),
+        flag: Arc::clone(&flag),
+    };
+    (flag, guard)
+}
+
+/// 取消正在进行的文件上传/下载（底栏进度条 × 按钮调用）；任务不存在或已结束时返回 false（幂等）。
+#[tauri::command]
+pub fn sftp_cancel_transfer(task_id: String) -> bool {
+    if let Ok(map) = transfer_cancels().lock() {
+        if let Some(flag) = map.get(&task_id) {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        Err(TRANSFER_CANCELLED_MSG.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// 生成单次传输命令的任务 id（同一命令内所有事件共用，前端按 key 归并；unix 毫秒 + 自增后缀）。
@@ -971,5 +1074,33 @@ pub async fn sftp_create(
         f.shutdown()
             .await
             .map_err(|e| format!("关闭远端文件 {path} 失败: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::{
+        ensure_not_cancelled, is_transfer_cancelled, register_transfer_cancel,
+        sftp_cancel_transfer, TRANSFER_CANCELLED_MSG,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cancel_registry_sets_flag_and_cleans_up_on_drop() {
+        let task_id = "test-cancel-registry";
+        let (flag, guard) = register_transfer_cancel(task_id);
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(ensure_not_cancelled(Some(flag.as_ref())).is_ok());
+        assert!(sftp_cancel_transfer(task_id.to_string()));
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(
+            ensure_not_cancelled(Some(flag.as_ref())).unwrap_err(),
+            TRANSFER_CANCELLED_MSG
+        );
+        assert!(is_transfer_cancelled(TRANSFER_CANCELLED_MSG));
+        assert!(!is_transfer_cancelled("读取远端失败"));
+        assert!(sftp_cancel_transfer(task_id.to_string()));
+        drop(guard);
+        assert!(!sftp_cancel_transfer(task_id.to_string()));
     }
 }

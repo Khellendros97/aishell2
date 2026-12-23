@@ -40,7 +40,7 @@ import { useEffect, useRef } from 'react';
 import '../sftp.css';
 import type { FsEntry, FsStat, SftpFavorite, SshExecResult } from '../../../types';
 import {
-  fsDelete, fsEnsureDir, getState, setSftpFavorites, setSftpHistory, sftpCopy, sftpCreate, sftpDelete, sftpDownload,
+  fsDelete, fsEnsureDir, getState, isTransferCancelledError, setSftpFavorites, setSftpHistory, sftpCopy, sftpCreate, sftpDelete, sftpDownload,
   sftpHome, sftpList, sftpOpen, sftpRename, sftpStat, sftpUniqueName, sftpUpload, sshExec, stagingAdd,
   timelineBindServer,
 } from '../../../api';
@@ -426,6 +426,7 @@ function bindDrop(root: HTMLElement, st: SftpTabState): void {
       toast('已上传 ' + payload.name, 'success');
       focusAfterRefresh(st, joinRemote(st.cwd, landed));
     } catch (err) {
+      if (isTransferCancelledError(err)) { toast('已取消上传', 'info'); return; }
       toast(String(err), 'error');
     }
   });
@@ -459,6 +460,7 @@ async function uploadOsFiles(dt: DataTransfer, st: SftpTabState): Promise<void> 
       toast('已上传 ' + name, 'success');
       focusAfterRefresh(st, joinRemote(st.cwd, landed));
     } catch (err) {
+      if (isTransferCancelledError(err)) { toast('已取消上传', 'info'); return; }
       toast(String(err), 'error');
     }
   }
@@ -564,6 +566,7 @@ async function pasteRemote(st: SftpTabState): Promise<void> {
     if (focusPath) focusAfterRefresh(st, focusPath);
     else void loadDir(st);
   } catch (err) {
+    if (isTransferCancelledError(err)) { toast('已取消上传（本地源文件未删除）', 'info'); void loadDir(st); return; }
     toast(String(err), 'error');
   }
 }
@@ -972,6 +975,7 @@ async function downloadRemote(st: SftpTabState, it: RemoteEntry): Promise<void> 
     useWorkbench.getState().setPanel('explorer');
     void revealLocalPath(dest);
   } catch (err) {
+    if (isTransferCancelledError(err)) { toast('已取消下载', 'info'); return; }
     toast(String(err), 'error');
   }
 }

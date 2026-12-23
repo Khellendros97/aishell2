@@ -22,8 +22,9 @@
  * hideProgress 保持静默（失败/异常兜底路径不发「完成」通知）；sftp done 依赖后端
  * SftpProgress.ok（失败不发）。SFTP 面板压缩/解压/备份在成功分支改调 completeProgress。
  */
-import { onSftpProgress, onStagingProgress } from '../../api';
+import { onSftpProgress, onStagingProgress, sftpCancelTransfer } from '../../api';
 import { NOTIFY_MIN_MS, notifyLongTask } from '../../shared/notify';
+import { icon } from '../../icons';
 import type { SftpProgress, StagingProgress } from '../../types';
 
 interface Task {
@@ -32,6 +33,10 @@ interface Task {
   /** 确定进度（0-100）或 null = 不确定（数据不足时显示滚动条） */
   pct: number | null;
   detail: string;
+  /** 可取消任务（SFTP 上传下载）的取消回调 */
+  cancel?: () => void;
+  /** 取消按钮悬浮提示 */
+  cancelTitle?: string;
   /** 任务槽首次出现时刻（耗时通知据此判定是否达到门槛） */
   startedAt: number;
 }
@@ -65,6 +70,16 @@ function render(): void {
       detail.className = 'wb-progress-detail';
       detail.textContent = t.detail;
       bar.append(fill, label, detail);
+      if (t.cancel) {
+        const cancel = document.createElement('button');
+        cancel.className = 'icon-btn wb-progress-cancel';
+        const cancelTitle = t.cancelTitle || '取消任务';
+        cancel.title = cancelTitle;
+        cancel.setAttribute('aria-label', cancelTitle);
+        cancel.innerHTML = icon('x');
+        cancel.addEventListener('click', (event) => { event.stopPropagation(); t.cancel?.(); });
+        bar.appendChild(cancel);
+      }
       el.appendChild(bar);
     }
   }
@@ -78,9 +93,9 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function upsert(key: string, title: string, pct: number | null, detail: string): void {
+function upsert(key: string, title: string, pct: number | null, detail: string, cancel?: () => void, cancelTitle?: string): void {
   const prev = tasks.get(key);
-  tasks.set(key, { key, title, pct, detail, startedAt: prev?.startedAt ?? Date.now() });
+  tasks.set(key, { key, title, pct, detail, cancel, cancelTitle, startedAt: prev?.startedAt ?? Date.now() });
   if (prev || rootEls().length) render();
 }
 
@@ -126,10 +141,12 @@ function ensureSubscribed(): void {
     }
     const dir = p.direction === 'upload' ? '上传' : '下载';
     const name = p.current.split('/').filter(Boolean).pop() || p.current;
+    const cancelFn = () => { void sftpCancelTransfer(p.taskId).catch(() => {}); };
+    const cancelTitle = `取消${dir}`;
     if (p.phase === 'bytes') {
       // 全部文件传输都显示确定进度条（不再按 10MB 门限区分大小文件）
       const pct = p.totalBytes ? Math.min(100, Math.round((p.doneBytes / p.totalBytes) * 100)) : 0;
-      upsert(p.taskId, `${dir} ${name}`, pct, formatBytes(p.doneBytes) + ' / ' + formatBytes(p.totalBytes));
+      upsert(p.taskId, `${dir} ${name}`, pct, formatBytes(p.doneBytes) + ' / ' + formatBytes(p.totalBytes), cancelFn, cancelTitle);
     } else {
       // files：任务槽先占位（无大文件时也显示「已处理 N 个文件」窗口）。
       // 若大文件正在传输（上一事件为 bytes 且未到 100%），保留其标题与百分比不被覆盖。
@@ -140,6 +157,8 @@ function ensureSubscribed(): void {
         streaming ? prev.title : `${dir}中`,
         streaming ? prev.pct : null,
         `已处理 ${p.filesDone} 个文件 · ${name}`,
+        cancelFn,
+        cancelTitle,
       );
     }
   });

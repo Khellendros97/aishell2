@@ -223,6 +223,12 @@ export const sftpUpload = (serverId: string, localPath: string, remoteDir: strin
 /** 下载远端文件/目录到本地目录（重名自动改名）；返回最终落地的完整本地路径 */
 export const sftpDownload = (serverId: string, remotePath: string, localDir: string) =>
   call<string>('sftp_download', { serverId, remotePath, localDir });
+/** 取消正在进行的文件上传/下载（参数为底栏进度条任务 taskId）；任务已结束返回 false（幂等） */
+export const sftpCancelTransfer = (taskId: string) =>
+  call<boolean>('sftp_cancel_transfer', { taskId });
+/** 判断错误是否为用户主动取消传输（后端返回「传输已取消」前缀，区别于普通失败） */
+export const isTransferCancelledError = (err: unknown): boolean =>
+  String(err).includes('传输已取消');
 /** 远端文件「系统方式打开」：先下载到临时目录，action=open 系统默认应用打开 / reveal 资源管理器定位；
  *  返回落地本地路径；无默认应用时 reject（调用方回退 reveal） */
 export const sftpOpen = (serverId: string, remotePath: string, action: 'open' | 'reveal') =>

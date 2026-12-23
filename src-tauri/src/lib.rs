@@ -378,6 +378,7 @@ pub fn run() {
             sftp::sftp_write,
             sftp::sftp_upload,
             sftp::sftp_download,
+            sftp::sftp_cancel_transfer,
             sftp::sftp_open,
             sftp::sftp_rename,
             sftp::sftp_copy,
