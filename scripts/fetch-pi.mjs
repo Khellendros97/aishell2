@@ -5,13 +5,14 @@
  * macOS/Linux 是 .tar.gz（系统 tar 解压）；二进制名 Windows 为 pi.exe，其余为 pi。
  * 构建前门（tauri.conf.json beforeBuildCommand 调用）：
  * - 二进制已存在时跳过（幂等，本机构建零开销）；
- * - 缺失时经 /releases/latest/download/ 重定向下载（不调 GitHub API，免鉴权免限流）并解压，
- *   保证干净环境也能出完整安装包。
+ * - 默认下载锁定版本 PI_VERSION（可用 AISHELL_PI_VERSION 环境变量覆盖）的直接 release 资产
+ *   （不调 GitHub API，免鉴权免限流）并解压；锁定版本保证 CI 与本地可复现构建，避免上游
+ *   latest 新版突然变更行为导致发布构建失败。
  * 强制更新：node scripts/fetch-pi.mjs --force（等价于手动跑 fetch-pi.sh）。
  * 不依赖 Git Bash：下载走 Node fetch，解压走系统自带组件。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, cpSync, renameSync, writeFileSync, chmodSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, readdirSync, rmSync, cpSync, renameSync, writeFileSync, chmodSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +39,12 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEST = path.join(ROOT, 'src-tauri', 'resources', 'pi');
 const PI_BIN = path.join(DEST, target.bin);
 
-if (existsSync(PI_BIN) && !FORCE) {
-  console.log(`==> ${PI_BIN} 已存在，跳过下载（强制更新请用 --force）`);
+/** 锁定默认 pi 版本（已通过 pi_guard_modes 集成测试验证）；env AISHELL_PI_VERSION 可临时指定其它版本。 */
+const PI_VERSION = process.env.AISHELL_PI_VERSION || 'v1.11.0';
+const VERSION_FILE = path.join(DEST, 'VERSION');
+const localVersion = existsSync(VERSION_FILE) ? readFileSync(VERSION_FILE, 'utf8').trim() : '';
+if (existsSync(PI_BIN) && localVersion === PI_VERSION && !FORCE) {
+  console.log(`==> pi ${PI_VERSION} 已就绪，跳过下载（强制更新请用 --force）`);
   process.exit(0);
 }
 
@@ -60,23 +65,12 @@ async function dumpHttpError(prefix, r) {
   fail(`${prefix}：HTTP ${r.status}${body ? ` — ${body}` : ''}`);
 }
 
-// 资产地址走 /releases/latest/download/<asset>：GitHub 302 到最新 release 的同名资产。
-// 不调 API——GHA runner 共享出口 IP 的匿名限流（60 次/小时）极易耗尽，
-// 跨仓使用 GITHUB_TOKEN 读其他仓库 release 也可能被鉴权策略拦；此路径无需任何鉴权。
-const LATEST_URL = `https://github.com/earendil-works/pi/releases/latest/download/${target.asset}`;
+// 直接按锁定 tag 拼 release 资产地址（不走 /latest/ 重定向，保证版本确定可复现）；
+// 下载时 fetch 自动跟随 GitHub 资产到 CDN 的 302，全程无需 GitHub API 鉴权。
+const version = PI_VERSION;
+const downloadUrl = `https://github.com/earendil-works/pi/releases/download/${version}/${target.asset}`;
 const UA = { 'User-Agent': 'aishell-build' };
-console.log(`==> 解析最新 release 资产（平台 ${platformKey}）...`);
-const redir = await fetch(LATEST_URL, { headers: UA, redirect: 'manual' }).catch((e) => {
-  fail(`资产地址请求失败：${e.message}`);
-});
-if (redir.status !== 301 && redir.status !== 302) {
-  await dumpHttpError(`资产地址解析失败（确认最新 release 中存在 ${target.asset}）`, redir);
-}
-const downloadUrl = redir.headers.get('location');
-if (!downloadUrl) fail('资产地址重定向缺少 Location 头');
-// 版本 tag 从重定向 URL 提取（…/releases/download/<tag>/<asset>），仅用于 VERSION 记录
-const version = downloadUrl.match(/\/releases\/download\/([^/]+)\//)?.[1] ?? 'unknown';
-console.log(`==> 最新版本：${version}`);
+console.log(`==> 目标 pi 版本：${version}（平台 ${platformKey}）`);
 
 const isZip = target.asset.endsWith('.zip');
 const pkgPath = path.join(tmpdir(), `pi-${Date.now()}${isZip ? '.zip' : '.tar.gz'}`);

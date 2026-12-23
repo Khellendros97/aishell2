@@ -514,13 +514,14 @@ impl Pi {
         }));
     }
 
+    // 1x1 有效 PNG：新版 pi 会压缩校验暂存图片，伪造字节会被丢弃并替换为提示文本
     fn prompt_steer_with_image(&mut self, id: &str, text: &str) {
         self.write(&json!({
             "id": id,
             "type": "prompt",
             "message": text,
             "streamingBehavior": "steer",
-            "images": [{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}],
+            "images": [{"type": "image", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "mimeType": "image/png"}],
         }));
     }
 
@@ -1069,12 +1070,12 @@ async fn steering_clear_queue_and_requeue_preserves_images() {
     assert!(
         content.iter().any(|block| {
             (block["type"] == "image"
-                && block["data"].as_str() == Some("aGVsbG8=")
+                && block["data"].as_str() == Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
                 && block["mimeType"].as_str() == Some("image/png"))
                 || (block["type"] == "image_url"
                     && block["image_url"]["url"]
                         .as_str()
-                        .is_some_and(|url| url == "data:image/png;base64,aGVsbG8="))
+                        .is_some_and(|url| url == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
         }),
         "图片块未按预期保留，实际 content: {content:?}"
     );
