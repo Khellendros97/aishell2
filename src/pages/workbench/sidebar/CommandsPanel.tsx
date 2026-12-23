@@ -19,7 +19,7 @@ import {
   createCommandFolder, deleteCommandFolder, getState, renameCommandFolder, setUiExpanded, upsertProject,
 } from '../../../api';
 import { useWorkbench, wbEvents, getActiveTerminalApi } from '../../../stores/workbench';
-import { attachCombo, confirmDialog, promptDialog, toast, uid } from '../../../ui';
+import { attachCombo, confirmDialog, copyText, promptDialog, toast, uid } from '../../../ui';
 import { Icon } from '../../../shared/Icon';
 import type { SidebarPanelDef } from './panel-types';
 import './commands.css';
@@ -324,6 +324,17 @@ function QuickCommandCard({ d, dragging, onDragStart, onDragEnd }: {
       <div className="wbs-commands-qc-cmd mono" title={qc.command}>{qc.command}</div>
       <div className="wbs-commands-qc-actions">
         <button className="btn small wbs-commands-copy" onClick={() => runOnTerminal('paste', qc.command)}>复制到终端</button>
+        <button
+          className="btn small wbs-commands-copy-clip"
+          title="复制命令文本到系统剪贴板"
+          onClick={() => {
+            void copyText(qc.command)
+              .then(() => toast('已复制到剪贴板', 'success'))
+              .catch(() => toast('复制到剪贴板失败', 'error'));
+          }}
+        >
+          复制到剪贴板
+        </button>
         <button className="btn small wbs-commands-run" onClick={() => runOnTerminal('execute', qc.command)}>立即执行</button>
       </div>
     </div>
