@@ -996,8 +996,13 @@ async function downloadRemote(st: SftpTabState, it: RemoteEntry): Promise<void> 
   }
 }
 
-/** 行内重命名(grid/table 共用:替换名称元素为输入框,回车提交 / Esc 还原) */
-function startRemoteRename(st: SftpTabState, it: RemoteEntry, row: HTMLElement): void {
+/** 行内重命名(grid/table 共用:替换名称元素为输入框,回车提交 / Esc 还原)。
+ *  按 it.path 在触发当下查询当前 DOM 行,不复用菜单弹出时捕获的行引用——
+ *  右键切换选中或后台刷新 renderView 会重建列表,旧行引用会变成脱离 DOM 的孤儿。 */
+function startRemoteRename(st: SftpTabState, it: RemoteEntry): void {
+  const row = Array.from(st.els.body.querySelectorAll<HTMLElement>('[data-path]'))
+    .find((el) => el.dataset.path === it.path);
+  if (!row || !row.isConnected) return;
   const nameEl = row.querySelector('.sf-name, .nm') as HTMLElement | null;
   if (!nameEl) return;
   const input = document.createElement('input');
@@ -1073,11 +1078,15 @@ async function stageRemoteItems(st: SftpTabState, items: RemoteEntry[]): Promise
 }
 
 /** 单选/多选共用的条目菜单:右键的条目不在选中集时先单选它,再按选中集提供操作 */
-function showEntryMenu(x: number, y: number, st: SftpTabState, it: RemoteEntry, row: HTMLElement): void {
+function showEntryMenu(x: number, y: number, st: SftpTabState, it: RemoteEntry): void {
   if (!st.sel.has(it.path)) {
     st.sel.clear();
     st.sel.add(it.path);
-    renderView(st);
+    // 只切 .sel 类不整表 renderView(同单击逻辑):避免重建列表替换行元素、闪烁
+    st.els.body.querySelectorAll('.sel').forEach((el) => el.classList.remove('sel'));
+    Array.from(st.els.body.querySelectorAll<HTMLElement>('[data-path]'))
+      .filter((el) => el.dataset.path === it.path)
+      .forEach((el) => el.classList.add('sel'));
   }
   const items = st.renderEntries.filter((e) => st.sel.has(e.path));
   const multi = items.length > 1;
@@ -1178,7 +1187,7 @@ function showEntryMenu(x: number, y: number, st: SftpTabState, it: RemoteEntry, 
     'sep',
     {
       label: '重命名', iconName: 'pencil', disabled: multi, disabledTip: '多选时不可用',
-      action: () => startRemoteRename(st, first, row),
+      action: () => startRemoteRename(st, first),
     },
     { label: '删除', iconName: 'trash', danger: true, action: () => void deleteRemote(st, items) },
     'sep',
@@ -1521,7 +1530,7 @@ function buildGrid(body: HTMLElement, st: SftpTabState, entries: RemoteEntry[]):
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      showEntryMenu(e.clientX, e.clientY, st, it, el);
+      showEntryMenu(e.clientX, e.clientY, st, it);
     });
     markClipped(el, st, it);
     bindDrag(el, it, st);
@@ -1701,7 +1710,7 @@ function buildTable(body: HTMLElement, st: SftpTabState, entries: RemoteEntry[])
     tr.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      showEntryMenu(e.clientX, e.clientY, st, it, tr);
+      showEntryMenu(e.clientX, e.clientY, st, it);
     });
     markClipped(tr, st, it);
     bindDrag(tr, it, st);
@@ -1944,9 +1953,7 @@ export function SftpTab({ tab, active: _active }: TabProps): JSX.Element {
       if (e.key === 'F2') {
         if (items.length !== 1) return;
         e.preventDefault();
-        const row = Array.from(st.els.body.querySelectorAll<HTMLElement>('[data-path]'))
-          .find((el) => el.dataset.path === items[0].path);
-        if (row) startRemoteRename(st, items[0], row);
+        startRemoteRename(st, items[0]);
         return;
       }
       if (e.key === 'Delete') {
