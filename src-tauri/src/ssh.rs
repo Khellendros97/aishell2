@@ -131,11 +131,21 @@ fn link_timeout(server: &store::Server) -> Duration {
     }
 }
 
+/// 客户端 SSH 标识（Banner）。部分网关/堡垒机按客户端指纹过滤非 OpenSSH 客户端：
+/// 现场实测目标（202.207.235.71:2222，Banner 为 SSH-2.0-OpenSSH）对 russh 默认的
+/// `SSH-2.0-russh_0.62.5` 在收到 Banner 后、回 KEXINIT 前直接 FIN/RST 断开（表现为
+/// `early eof`），而客户端标识改为 `SSH-2.0-OpenSSH_9.5` 后（无论是否带 MLKEM 的 KEXINIT）
+/// 均 1ms 左右正常返回 KEXINIT。OpenSSH 服务端本身不校验客户端版本号，统一用此标识无副作用。
+const CLIENT_BANNER: &str = "SSH-2.0-OpenSSH_9.5";
+
 /// russh 默认候选不含 ECDH，部分堡垒机因此退到慢速 DH-GEX（实测单次超过 20s）。
 /// 保留默认顺序，仅在首个 DH-GEX 前插入 NIST ECDH：Curve25519 仍优先，DH 回退不变。
 /// 老式网络设备（交换机/防火墙旧固件）的 SHA-1/CBC 兼容由 `append_legacy_algorithms` 兜底。
 fn client_config() -> client::Config {
-    let mut config = client::Config::default();
+    let mut config = client::Config {
+        client_id: russh::SshId::Standard(CLIENT_BANNER.into()),
+        ..Default::default()
+    };
     let mut kex = config.preferred.kex.to_vec();
     let insert_at = kex
         .iter()
@@ -1283,5 +1293,16 @@ mod tests {
             .key
             .iter()
             .any(|algo| matches!(algo, russh::keys::ssh_key::Algorithm::Rsa { hash: None })));
+    }
+
+    /// 网关按客户端 Banner 过滤 russh 时的兼容：client_config 必须发 OpenSSH 风格标识，
+    /// 避免对端在 KEXINIT 前直接 FIN/RST（early eof）。
+    #[test]
+    fn client_config_uses_openssh_banner_for_fingerprint_gateways() {
+        let config = client_config();
+        assert!(
+            matches!(&config.client_id, russh::SshId::Standard(id) if id.as_ref() == "SSH-2.0-OpenSSH_9.5"),
+            "客户端 Banner 应为已实测放行的 OpenSSH 标识"
+        );
     }
 }
