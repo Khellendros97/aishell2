@@ -52,6 +52,8 @@ export interface Settings {
   notifyLongTasks: boolean;
   /** 自动录制终端：开启后每个终端会话建立时自动开始录制日志（可手动停止）；旧配置无此字段按关闭 */
   autoRecordTerminal: boolean;
+  /** 默认展开历史命令：新建终端时默认展开右侧历史命令抽屉；旧配置无此字段按关闭 */
+  defaultExpandHistory: boolean;
   /** 全局记录本地/SSH 单行命令并提供历史补全；旧配置无此字段按开启 */
   commandHistoryEnabled: boolean;
   /** 终端关闭前执行命令：关闭终端标签/重连会话或退出程序时先向终端发送该命令（如 exit），空串不执行；旧配置无此字段按空串 */

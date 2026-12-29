@@ -56,6 +56,7 @@ interface SysFields {
   notifyAi: boolean;
   notifyLongTasks: boolean;
   autoRecordTerminal: boolean;
+  defaultExpandHistory: boolean;
   commandHistoryEnabled: boolean;
   terminalCloseCommand: string;
   terminalFontFamily: string;
@@ -70,7 +71,7 @@ const EMPTY_FIELDS: SysFields = {
   effort: 'low', inputModes: ['text'], searchEnabled: false, searchProvider: 'deepseek', braveKey: '', aiWorkdir: false,
   approvalMode: 'smart', autoBackup: false, mcpPort: '', compactServerList: false,
   sidebarDefault: 'explorer',
-  tunnelAutoStart: true, notifyAi: true, notifyLongTasks: true, autoRecordTerminal: false,
+  tunnelAutoStart: true, notifyAi: true, notifyLongTasks: true, autoRecordTerminal: false, defaultExpandHistory: false,
   commandHistoryEnabled: true, terminalCloseCommand: '',
   terminalFontFamily: '', terminalFontSize: '13',
   fileOpenMode: 'editor-first', closeToTray: false,
@@ -231,6 +232,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyAi: s.settings.notifyAi ?? true,
       notifyLongTasks: s.settings.notifyLongTasks ?? true,
       autoRecordTerminal: s.settings.autoRecordTerminal ?? false,
+      defaultExpandHistory: s.settings.defaultExpandHistory ?? false,
       commandHistoryEnabled: s.settings.commandHistoryEnabled ?? true,
       terminalCloseCommand: s.settings.terminalCloseCommand ?? '',
       terminalFontFamily: s.settings.terminalFontFamily ?? '',
@@ -350,6 +352,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
       notifyAi: fields.notifyAi,
       notifyLongTasks: fields.notifyLongTasks,
       autoRecordTerminal: fields.autoRecordTerminal,
+      defaultExpandHistory: fields.defaultExpandHistory,
       commandHistoryEnabled: fields.commandHistoryEnabled,
       terminalCloseCommand: fields.terminalCloseCommand.trim(),
       terminalFontFamily: fields.terminalFontFamily.trim(),
@@ -607,6 +610,16 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
                   onChange={(e) => { const checked = e.currentTarget.checked; setFields((f) => ({ ...f, autoRecordTerminal: checked })); }}
                 />
                 <div className="hint">开启后，每个终端（SSH/本地）会话建立时自动开始录制输出到项目目录 .aishell/record/&lt;名称&gt;-&lt;时间戳&gt;.log，可在终端顶部「停止录制」按钮手动结束；关闭后终端不再自动录制，已有的录制按钮仍可手动开启</div>
+              </div>
+              <div className="field">
+                <label>默认展开历史命令</label>
+                <input
+                  id="f-default-expand-history"
+                  type="checkbox"
+                  checked={fields.defaultExpandHistory}
+                  onChange={(e) => { const checked = e.currentTarget.checked; setFields((f) => ({ ...f, defaultExpandHistory: checked })); }}
+                />
+                <div className="hint">开启后，新建终端会话时默认展开右侧历史命令抽屉（已打开的终端不受影响）；也可点击终端右缘 / 抽屉左缘的侧边竖条随时展开或折叠</div>
               </div>
               <div className="field">
                 <label>全局命令历史与补全</label>

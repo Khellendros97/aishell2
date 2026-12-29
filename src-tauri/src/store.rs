@@ -202,6 +202,10 @@ pub struct Settings {
     /// 旧配置无此字段时按关闭处理（默认关闭，不改变既有用户行为）。
     #[serde(default)]
     pub auto_record_terminal: bool,
+    /// 默认展开历史命令：开启后新建终端默认展开右侧历史命令抽屉。
+    /// 旧配置无此字段时按关闭处理（默认不展开）。
+    #[serde(default)]
+    pub default_expand_history: bool,
     /// 工作台菜单栏默认打开项（收起菜单栏/仪表盘/本地文件/服务器列表）；
     /// 旧配置无此字段时按本地文件处理（保持原行为）。
     #[serde(default)]
@@ -249,6 +253,7 @@ impl Default for Settings {
             notify_ai: true,
             notify_long_tasks: true,
             auto_record_terminal: false,
+            default_expand_history: false,
             sidebar_default: SidebarDefault::default(),
             file_open_mode: FileOpenMode::default(),
             close_to_tray: false,
@@ -4459,6 +4464,7 @@ mod tests {
                 notify_ai: true,
                 notify_long_tasks: true,
                 auto_record_terminal: false,
+                default_expand_history: false,
                 sidebar_default: crate::store::SidebarDefault::default(),
                 file_open_mode: crate::store::FileOpenMode::default(),
                 close_to_tray: false,
@@ -7733,6 +7739,7 @@ mod tests {
                     notify_ai: true,
                     notify_long_tasks: true,
                     auto_record_terminal: false,
+                    default_expand_history: false,
                     sidebar_default: crate::store::SidebarDefault::default(),
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
@@ -7941,6 +7948,7 @@ mod tests {
                     notify_ai: true,
                     notify_long_tasks: true,
                     auto_record_terminal: false,
+                    default_expand_history: false,
                     sidebar_default: crate::store::SidebarDefault::default(),
                     file_open_mode: crate::store::FileOpenMode::default(),
                     close_to_tray: false,
@@ -9018,6 +9026,34 @@ mod tests {
         assert!(
             reloaded.settings().notify_long_tasks,
             "旧配置无 notifyLongTasks 字段默认开启"
+        );
+    }
+
+    /// 默认展开历史命令：全新默认关闭；旧配置无 defaultExpandHistory 字段同样按关闭。
+    #[test]
+    fn default_expand_history_defaults_off_legacy_config() {
+        let config = temp_config_dir("default-expand-history");
+        let store = test_store(config.clone());
+        store
+            .save_settings(store.settings().clone(), None, None)
+            .unwrap();
+        assert!(!store.settings().default_expand_history, "全新默认应为不展开");
+        let state_path = config.join(STATE_FILE);
+        let raw = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("settings")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("defaultExpandHistory");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let reloaded = test_store(config);
+        assert!(
+            !reloaded.settings().default_expand_history,
+            "旧配置无 defaultExpandHistory 字段默认不展开"
         );
     }
 

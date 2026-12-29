@@ -24,35 +24,33 @@ export function TerminalTab({ tab, active }: TabProps): JSX.Element {
     drawer: useRef<HTMLDivElement>(null),
     drawerBody: useRef<HTMLDivElement>(null),
     drawerToggle: useRef<HTMLButtonElement>(null),
-    drawerClose: useRef<HTMLButtonElement>(null),
     clearBtn: useRef<HTMLButtonElement>(null),
     addChatBtn: useRef<HTMLButtonElement>(null),
     pinBtn: useRef<HTMLButtonElement>(null),
     recBtn: useRef<HTMLButtonElement>(null),
   };
   /* 挂载=会话开始,卸载=销毁,active 变化=聚焦/fit;会话初始化前的初始按钮态与
-     legacy 构造器一致(清空按钮禁用、其余启用、抽屉可见、信息栏命令为空)。 */
+     legacy 构造器一致(清空按钮禁用、其余启用、抽屉默认收起、信息栏命令为空)。 */
   useTerminal(tab, active, els);
 
   return (
     <div className="term-root">
       <div className="term-info">
-        <span>最后命令:</span>
+        <span className="term-info-label">最后命令:</span>
         <span ref={els.infoCmd} className="term-info-cmd"></span>
         <span className="term-info-spacer"></span>
-        <button ref={els.drawerToggle} className="btn small term-toggle-drawer" title="历史命令"><Icon name="history" /> 历史命令</button>
-        <button ref={els.pinBtn} className="btn small term-pin"><Icon name="star" /> 命令收藏</button>
-        <button ref={els.addChatBtn} className="btn small term-addchat"><Icon name="chatPlus" /> 添加到chat</button>
-        <button ref={els.recBtn} className="btn small term-rec" title="录制终端输出到日志文件"><Icon name="circle" /> 录制</button>
+        <button ref={els.pinBtn} className="btn small term-info-btn term-pin" title="命令收藏"><Icon name="star" /> 命令收藏</button>
+        <button ref={els.addChatBtn} className="btn small term-info-btn term-addchat" title="添加到chat"><Icon name="chatPlus" /> 添加到chat</button>
+        <button ref={els.recBtn} className="btn small term-info-btn term-rec" title="录制终端输出到日志文件"><Icon name="circle" /> 录制</button>
       </div>
       <div className="term-main">
         <div ref={els.host} className="term-xterm"></div>
-        <div ref={els.drawer} className="term-drawer">
+        <button ref={els.drawerToggle} type="button" className="term-drawer-rail" title="展开历史命令" aria-label="展开历史命令" aria-expanded="false"><Icon name="chevronLeft" /></button>
+        <div ref={els.drawer} className="term-drawer term-drawer-hidden">
           <div className="term-drawer-head">
             <span>历史命令</span>
             <span className="term-drawer-actions">
               <button ref={els.clearBtn} className="icon-btn term-drawer-clear" title="清空历史命令" disabled><Icon name="trash" /></button>
-              <button ref={els.drawerClose} className="btn small ghost term-drawer-close">收起</button>
             </span>
           </div>
           <div ref={els.drawerBody} className="term-drawer-body"></div>

@@ -330,7 +330,6 @@ export interface TermElements {
   drawer: HTMLElement;
   drawerBody: HTMLElement;
   drawerToggle: HTMLButtonElement;
-  drawerClose: HTMLButtonElement;
   clearBtn: HTMLButtonElement;
   addChatBtn: HTMLButtonElement;
   pinBtn: HTMLButtonElement;
@@ -344,7 +343,6 @@ export interface TermElementRefs {
   drawer: RefObject<HTMLDivElement>;
   drawerBody: RefObject<HTMLDivElement>;
   drawerToggle: RefObject<HTMLButtonElement>;
-  drawerClose: RefObject<HTMLButtonElement>;
   clearBtn: RefObject<HTMLButtonElement>;
   addChatBtn: RefObject<HTMLButtonElement>;
   pinBtn: RefObject<HTMLButtonElement>;
@@ -379,6 +377,8 @@ class TermSession {
   private readonly drawer: HTMLElement;
   private readonly drawerBody: HTMLElement;
   private readonly drawerToggle: HTMLButtonElement;
+  /** 用户手动点过侧边开关后，初始默认展开设置不再覆盖其选择 */
+  private drawerManual = false;
   private readonly clearBtn: HTMLButtonElement;
 
   /** 录制状态标记（路径由 term_record_stop 返回,不额外持有）。 */
@@ -467,10 +467,17 @@ class TermSession {
     this.highlightsEnabled = (tab.data as { kind?: string }).kind === 'ssh';
 
     this.clearBtn.disabled = true; // 初始无区块
-    this.drawerToggle.onclick = () => this.drawer.classList.toggle('term-drawer-hidden');
-    els.drawerClose.onclick = () => {
-      this.drawer.classList.add('term-drawer-hidden');
+    this.drawerToggle.onclick = () => {
+      this.drawerManual = true;
+      this.setDrawerOpen(this.drawer.classList.contains('term-drawer-hidden'));
     };
+    this.syncDrawerToggle();
+    /* 抽屉 JSX 初始带 term-drawer-hidden（默认不展开）；读取「默认展开历史命令」为开时自动展开 */
+    void getState()
+      .then((s) => {
+        if (!this.drawerManual && s.settings.defaultExpandHistory) this.setDrawerOpen(true);
+      })
+      .catch(() => { /* 设置读取失败保持默认收起 */ });
     this.clearBtn.onclick = () => this.clearHistoryBlocks();
     this.addChatBtn.onclick = () => this.sendToAI(this.takeSnapshot());
     this.recBtn.onclick = () => void this.toggleRecording();
@@ -1586,8 +1593,24 @@ class TermSession {
     this.pinBtn.disabled = !this.lastCommand;
   }
 
+  /** 同步历史命令抽屉显隐与侧边开关状态，并重新适配终端尺寸。 */
+  private setDrawerOpen(open: boolean): void {
+    this.drawer.classList.toggle('term-drawer-hidden', !open);
+    this.syncDrawerToggle();
+    this.fitTerm();
+  }
+
+  private syncDrawerToggle(): void {
+    const open = !this.drawer.classList.contains('term-drawer-hidden');
+    const tip = `${open ? '折叠' : '展开'}历史命令 (${this.blocks.length})`;
+    this.drawerToggle.innerHTML = icon(open ? 'chevronRight' : 'chevronLeft');
+    this.drawerToggle.title = tip;
+    this.drawerToggle.setAttribute('aria-label', tip);
+    this.drawerToggle.setAttribute('aria-expanded', String(open));
+  }
+
   private renderDrawer(): void {
-    this.drawerToggle.innerHTML = `${icon('history')} 历史命令 (${this.blocks.length})`;
+    this.syncDrawerToggle();
     this.clearBtn.disabled = this.blocks.length === 0;
     this.drawerBody.innerHTML = '';
     for (let bi = 0; bi < this.blocks.length; bi++) {
@@ -2216,13 +2239,12 @@ export function useTerminal(tab: Tab, active: boolean, els: TermElementRefs): vo
     const drawer = els.drawer.current;
     const drawerBody = els.drawerBody.current;
     const drawerToggle = els.drawerToggle.current;
-    const drawerClose = els.drawerClose.current;
     const clearBtn = els.clearBtn.current;
     const addChatBtn = els.addChatBtn.current;
     const pinBtn = els.pinBtn.current;
     const recBtn = els.recBtn.current;
-    if (!host || !infoCmd || !drawer || !drawerBody || !drawerToggle || !drawerClose || !clearBtn || !addChatBtn || !pinBtn || !recBtn) return;
-    const session = new TermSession(tab, { host, infoCmd, drawer, drawerBody, drawerToggle, drawerClose, clearBtn, addChatBtn, pinBtn, recBtn });
+    if (!host || !infoCmd || !drawer || !drawerBody || !drawerToggle || !clearBtn || !addChatBtn || !pinBtn || !recBtn) return;
+    const session = new TermSession(tab, { host, infoCmd, drawer, drawerBody, drawerToggle, clearBtn, addChatBtn, pinBtn, recBtn });
     sessionRef.current = session;
     liveTerms.add(session);
     const api: TerminalApi = {
