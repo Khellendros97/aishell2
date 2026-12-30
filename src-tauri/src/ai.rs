@@ -332,9 +332,32 @@ pub struct AiProc {
     /// 启动时技能快照指纹（origin|name|enabled|scope|正文 稳定序列化）；ai_chat 发现
     /// 该项目指纹变化时 kill/wait/摘除后按同一 session 文件重生，下一条消息即生效。
     skill_fingerprint: String,
+    /// 启动时第三方 MCP 配置指纹；MCP 变更（连接参数/密钥/启停）后下次 ai_chat 重生 sidecar。
+    mcp_fingerprint: String,
+    /// Windows Job Object（KILL_ON_JOB_CLOSE）：pi 退出/崩溃/被回收时连带清理全部 MCP stdio 子进程树
+    mcp_job: crate::mcp_client::ChildJobTree,
     /// 最近一次发起对话（ai_chat 发 prompt）的时刻；空闲回收线程据此判断是否超时回收。
     /// 生成/审批等待期间 busy=true 不参与回收判定，故只需在发送时刷新。
     last_active: Instant,
+}
+
+/// 结束 pi 子进程并连带清理其拉起的第三方 stdio MCP 孙进程树，防孤儿驻留后台。
+fn kill_child_tree(child: &mut Child, job: &crate::mcp_client::ChildJobTree) {
+    // 优先经 Job Object 内核级整树终止（不依赖父进程存活）
+    job.kill_tree();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut tk = std::process::Command::new("taskkill");
+        tk.args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        // 兜底（job 挂载失败场景）：同步等 taskkill 杀完整棵树再补 child.kill()
+        let _ = tk.status();
+    }
+    let _ = child.kill();
 }
 
 fn staged_items(queue: &[StagedMessage]) -> Vec<serde_json::Value> {
@@ -724,6 +747,13 @@ impl AiManager {
                 tools.push_str(",web_fetch");
             }
         }
+        // 第三方 MCP：仅在有启用服务器时追加 mcp__* / tool_search / codemode（--tools 含 mcp__ 前缀即开启 MCP 过滤；
+        // 无启用时不追加，保持原有 --tools 精确不变）。mcp.json 同步落盘供 pi MCP 扩展读取，密钥经 env 注入。
+        let mcp_has_servers = crate::mcp_client::mcp_has_enabled(&self.store);
+        if mcp_has_servers {
+            let _ = crate::mcp_client::sync_runtime_files(&self.store, &self.agent_dir);
+            tools.push_str(",mcp__*,tool_search,codemode");
+        }
 
         // 会话持久化（每 key 固定路径）：pi 自动把对话条目落盘到此 jsonl；
         // 模式跨 suggest 边界切换时重启进程，凭同一路径恢复完整对话历史（探针验证）。
@@ -750,8 +780,17 @@ impl AiManager {
         .args(["--no-extensions", "--extension"])
         .arg(&guard_path)
         .args(["--extension"])
-        .arg(&search_path)
-        .args(["--no-approve", "--session"])
+        .arg(&search_path);
+        // 关键：pi 的 --no-extensions 会连同内置 builtin 扩展（mcp/codemode/tool-search）一起过滤掉；
+        // 有启用 MCP 服务器时必须显式挂载这三个 builtin: 扩展，否则 --tools 里的 mcp__* 一个工具也注册不上。
+        if mcp_has_servers {
+            cmd.args([
+                "--extension", "builtin:mcp",
+                "--extension", "builtin:codemode",
+                "--extension", "builtin:tool-search",
+            ]);
+        }
+        cmd.args(["--no-approve", "--session"])
         .arg(&session_path)
         .args([
             "--no-context-files",
@@ -770,6 +809,7 @@ impl AiManager {
             // 任意 project/session 参数，后端动作桥以 key 推导为准、payload 仅作一致性参考）
             .env("AISHELL_PROJECT_ID", project_id)
             .env("AISHELL_SESSION_ID", session_id)
+            .envs(crate::mcp_client::mcp_env_for_process(&self.store))
             // 系统任务上下文标记（欢迎页迁移任务等）：guard 据此对探查类 py 脚本免逐条审批，
             // 含 aishell.config 配置写入的脚本仍回退人工（见 aishell-guard.ts pyNeedsApproval）
             .env(
@@ -1019,6 +1059,9 @@ impl AiManager {
                             if let Some(obj) = trace_args.as_object_mut() {
                                 obj.remove("content");
                             }
+                            if tool.starts_with("mcp__") || tool == "codemode" {
+                                trace_args = crate::mcp_client::redact_value(&trace_args);
+                            }
                             tool_starts.insert(
                                 trace_id,
                                 (tool.to_string(), trace_args.to_string(), crate::trace::now_ms()),
@@ -1053,42 +1096,56 @@ impl AiManager {
                                 }
                             }
                         }
-                        if mode != AiMode::Suggest && CONTROLLED_TOOLS.contains(&tool) {
-                            let tool_call_id = ev
-                                .get("toolCallId")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                        let tool_call_id = ev
+                            .get("toolCallId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let is_mcp_card = tool.starts_with("mcp__") || tool == "codemode";
+                        let is_nested = tool_call_id.contains('/');
+                        if (mode != AiMode::Suggest && CONTROLLED_TOOLS.contains(&tool)) || is_mcp_card || is_nested {
                             // args 剥离 content（文件正文不进事件，避免 UI/审计膨胀）
                             let mut args = ev.get("args").cloned().unwrap_or_else(|| json!({}));
                             if let Some(obj) = args.as_object_mut() {
                                 obj.remove("content");
                             }
-                            // 影响计划登记（yolo 也走：执行时按确定性计划快照；unbounded 不拦截，
-                            // 极高风险在 guard 层转人工）：
-                            // run_command（仅远程）与 SFTP 传输在 AISHELL_ACTION 前需要
-                            // 会话级参数绑定；上传还需要暂存信息，下载虽不改远端，仍需
-                            // 防止审批后替换本地/远端路径。
-                            let target = args
-                                .get("target")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            let is_remote_cmd = tool == "run_command" && target == "remote";
-                            if is_remote_cmd || tool == "sftp_upload" || tool == "sftp_download" {
-                                impact_tracker.insert(
-                                    tool_call_id.clone(),
-                                    ImpactEntry {
-                                        tool: tool.to_string(),
-                                        payload: args.clone(),
-                                        cwd: None,
-                                        fingerprint: None,
-                                        plan: None,
-                                    },
-                                );
+                            if is_mcp_card {
+                                args = crate::mcp_client::redact_value(&args);
                             }
+                            if mode != AiMode::Suggest && CONTROLLED_TOOLS.contains(&tool) {
+                                // 影响计划登记（yolo 也走：执行时按确定性计划快照；unbounded 不拦截，
+                                // 极高风险在 guard 层转人工）
+                                let target = args
+                                    .get("target")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let is_remote_cmd = tool == "run_command" && target == "remote";
+                                if is_remote_cmd || tool == "sftp_upload" || tool == "sftp_download" {
+                                    impact_tracker.insert(
+                                        tool_call_id.clone(),
+                                        ImpactEntry {
+                                            tool: tool.to_string(),
+                                            payload: args.clone(),
+                                            cwd: None,
+                                            fingerprint: None,
+                                            plan: None,
+                                        },
+                                    );
+                                }
+                            }
+                            let mcp_server = if tool.starts_with("mcp__") {
+                                crate::mcp_client::server_name_for_tool(&store2, tool).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let parent_tool_call_id = tool_call_id.split_once('/').map(|(p, _)| p.to_string());
+                            let tool_short = tool.strip_prefix("mcp__")
+                                .and_then(|r| r.find("__").map(|i| &r[i + 2..]))
+                                .unwrap_or(tool);
                             emit_ai_event(&app2,
                                 &event,
-                                json!({"type": "actionStart", "toolCallId": tool_call_id, "tool": tool, "args": args}),
+                                json!({"type": "actionStart", "toolCallId": tool_call_id, "tool": tool, "args": args,
+                                    "mcpServer": mcp_server, "parentToolCallId": parent_tool_call_id, "toolShort": tool_short}),
                             );
                         } else {
                             let label = ev
@@ -1231,12 +1288,15 @@ impl AiManager {
                                 let _ = app2.emit("fs:changed", json!({"path": abs}));
                             }
                         }
-                        if mode != AiMode::Suggest && CONTROLLED_TOOLS.contains(&tool) {
-                            let tool_call_id = ev
-                                .get("toolCallId")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                        let tool_call_id_end = ev
+                            .get("toolCallId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let is_mcp_card_end = tool.starts_with("mcp__") || tool == "codemode";
+                        let is_nested_end = tool_call_id_end.contains('/');
+                        if is_mcp_card_end || is_nested_end || (mode != AiMode::Suggest && CONTROLLED_TOOLS.contains(&tool)) {
+                            let tool_call_id = tool_call_id_end;
                             let is_error = ev.get("isError").and_then(serde_json::Value::as_bool).unwrap_or(false);
                             // 结果正文：优先 result.content[0].text；错误时回退 errorMessage
                             let result = ev
@@ -1249,10 +1309,32 @@ impl AiManager {
                                 .or_else(|| ev.get("errorMessage").and_then(serde_json::Value::as_str))
                                 .unwrap_or(if is_error { "动作执行失败" } else { "" })
                                 .to_string();
-                            emit_ai_event(&app2,
-                                &event,
-                                json!({"type": "actionEnd", "toolCallId": tool_call_id, "tool": tool, "isError": is_error, "result": result}),
-                            );
+                            if is_mcp_card_end || is_nested_end {
+                                let display_result: String = result.chars().take(4000).collect();
+                                let mcp_server = if tool.starts_with("mcp__") {
+                                    crate::mcp_client::server_name_for_tool(&store2, tool).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                let parent_tool_call_id = tool_call_id.split_once('/').map(|(p, _)| p.to_string());
+                                let tool_short = tool.strip_prefix("mcp__")
+                                    .and_then(|r| r.find("__").map(|i| &r[i + 2..]))
+                                    .unwrap_or(tool);
+                                let calls = if tool == "codemode" {
+                                    ev.get("result").and_then(|r| r.get("details")).and_then(|d| d.get("calls")).cloned()
+                                } else { None };
+                                emit_ai_event(&app2,
+                                    &event,
+                                    json!({"type": "actionEnd", "toolCallId": tool_call_id, "tool": tool, "isError": is_error,
+                                        "result": display_result, "mcpServer": mcp_server, "parentToolCallId": parent_tool_call_id,
+                                        "toolShort": tool_short, "calls": calls}),
+                                );
+                            } else {
+                                emit_ai_event(&app2,
+                                    &event,
+                                    json!({"type": "actionEnd", "toolCallId": tool_call_id, "tool": tool, "isError": is_error, "result": result}),
+                                );
+                            }
                         }
                     }
                     "turn_start" => {
@@ -1495,6 +1577,7 @@ impl AiManager {
             .insert(
                 key.to_string(),
                 AiProc {
+                    mcp_job: crate::mcp_client::ChildJobTree::attach(child.id()),
                     child,
                     stdin,
                     busy,
@@ -1507,6 +1590,7 @@ impl AiManager {
                     rpc_waiters,
                     queue_op,
                     skill_fingerprint: loaded.fingerprint,
+                    mcp_fingerprint: crate::mcp_client::mcp_fingerprint(&self.store),
                     last_active: Instant::now(),
                 },
             );
@@ -1529,6 +1613,25 @@ impl AiManager {
     /// 杀掉全部子进程（应用退出时调用；Drop 也会兜底）。
     pub fn kill_all(&self) {
         self.kill_keys(|_| true);
+    }
+
+    /// 第三方 MCP 连接参数/启停变更后回收所有**空闲** sidecar（busy 的留给 mcp_fingerprint 下条消息前重生，
+    /// 或直接由 busy sidecar 下次 mcp 调用受 policy 约束）；下次对话从 session jsonl 恢复上下文。
+    pub fn kill_idle_for_mcp_change(&self) {
+        let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+        let idle_keys: Vec<String> = procs
+            .iter()
+            .filter(|(_, p)| !p.busy.load(Ordering::SeqCst))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in idle_keys {
+            if let Some(mut proc) = procs.remove(&key) {
+                cancel_approvals(&mut proc);
+                proc.killed.store(true, Ordering::SeqCst);
+                kill_child_tree(&mut proc.child, &proc.mcp_job);
+                let _ = proc.child.wait();
+            }
+        }
     }
 
     /// 是否有任一 pi 进程处于生成/审批等待（busy=true，语义同空闲回收判定）。
@@ -1561,7 +1664,7 @@ impl AiManager {
         // 保持进程表锁直到 wait 完成，避免 ai_chat 在停止和摘除之间重用旧进程。
         for key in dead {
             if let Some(mut proc) = procs.remove(&key) {
-                let _ = proc.child.kill();
+                kill_child_tree(&mut proc.child, &proc.mcp_job);
                 let _ = proc.child.wait();
             }
         }
@@ -1591,7 +1694,7 @@ impl AiManager {
                 if let Some(mut proc) = procs.remove(&key) {
                     cancel_approvals(&mut proc);
                     proc.killed.store(true, Ordering::SeqCst);
-                    let _ = proc.child.kill();
+                    kill_child_tree(&mut proc.child, &proc.mcp_job);
                     let _ = proc.child.wait();
                     crate::trace::log(
                         &key,
@@ -2875,16 +2978,17 @@ pub async fn ai_chat(
         // 锁外计算（文件 I/O），锁内仅比较。
         let fingerprint = mgr.load_skills(&project_id)?.fingerprint;
         let current_env_names = mgr.store.env_var_list().map(|items| items.into_iter().map(|item| item.name).collect::<Vec<_>>()).unwrap_or_default();
+        let current_mcp_fingerprint = crate::mcp_client::mcp_fingerprint(&mgr.store);
         let needs_restart = match procs.get(&key) {
             None => true,
-            Some(p) => p.skill_fingerprint != fingerprint || p.env_var_names != current_env_names,
+            Some(p) => p.skill_fingerprint != fingerprint || p.env_var_names != current_env_names || p.mcp_fingerprint != current_mcp_fingerprint,
         };
         if needs_restart {
             // 沿用 kill_keys 的取消审批 + kill/wait + 摘除流程；随后释放锁，按同一 session 文件 spawn
             if let Some(mut old) = procs.remove(&key) {
                 cancel_approvals(&mut old);
                 old.killed.store(true, Ordering::SeqCst);
-                let _ = old.child.kill();
+                kill_child_tree(&mut old.child, &old.mcp_job);
                 let _ = old.child.wait();
             }
             drop(procs);
@@ -3393,7 +3497,7 @@ pub async fn ai_abort(
     if let Some(mut old) = procs.remove(&key) {
         cancel_approvals(&mut old);
         old.killed.store(true, Ordering::SeqCst);
-        let _ = old.child.kill();
+        kill_child_tree(&mut old.child, &old.mcp_job);
         let _ = old.child.wait();
     }
     Ok(())

@@ -6,7 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
-  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, EnvVarInfo, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
+  AiMode, DashboardRender, DashboardSpec, AiWindowChangedEvent, AiRepairReport, AppState, ArchiveMode, AttachImageItem, AttachedImage, BrowserEvent, BrowserFavorite, BrowserHistoryItem, BrowserProxyConfig, BrowserState, ChatMsg, ChatSession, CommandHistoryEntry, CommandHistoryKind, ConfigChanged, Credential, CredentialMode, DbConnection, DbKind, EnvVarInfo, FsEntry, FsStat, KeyPairInfo, McpDeviceConfig, McpCodemodeCall, McpImportOutcome, McpServerConfig, McpServerInput, McpServerItem, McpStatus, NotesListing, PcapReadOut, Project, ReadImageOut, RestoreOutcome, Server, Settings, ServerCredentialDeleteResult, ServerSaveResult, SftpFavorite, SftpProgress, SftpWriteResult, SkillDocument, SkillOrigin, SkillSummary, StagedFile, StagingClearOutcome, StagingContent, StagingDiff, StagingExportOutcome, StagingProgress, SshExecResult, Theme, TimelineEntry, TimelineQuery, TimelineTag, TraceEntry, TunnelConfig, TunnelState, XshellImportResult,
 } from './types';
 
 export function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -46,6 +46,20 @@ export const envVarList = () => call<EnvVarInfo[]>('env_var_list');
 export const envVarSave = (id: string | null, name: string, value: string | null) =>
   call<EnvVarInfo>('env_var_save', { id, name, value });
 export const envVarDelete = (id: string) => call<void>('env_var_delete', { id });
+
+/* ---------------- 第三方 MCP 服务（MCP 客户端：外部 MCP Server → AIShell AI） ----------------
+   env/headers 的 value 传 null 或空串表示保持原值；值只进 keyring。 */
+export const mcpClientList = () => call<McpServerItem[]>('mcp_client_list');
+export const mcpClientSave = (input: McpServerInput) =>
+  call<McpServerItem>('mcp_client_save', { input });
+export const mcpClientDelete = (id: string) => call<void>('mcp_client_delete', { id });
+export const mcpClientSetEnabled = (id: string, enabled: boolean) =>
+  call<McpServerItem>('mcp_client_set_enabled', { id, enabled });
+export const mcpClientSetAutoApprove = (id: string, autoApprove: boolean) =>
+  call<McpServerConfig>('mcp_client_set_auto_approve', { id, autoApprove });
+export const mcpClientTest = (id: string) => call<McpServerItem>('mcp_client_test', { id });
+export const mcpClientImportJson = (jsonText: string) =>
+  call<McpImportOutcome>('mcp_client_import_json', { jsonText });
 /** 清除凭据库中未被任何服务器引用的凭据及其 keyring 密钥，返回清除数量。 */
 export const clearUnreferencedCredentials = () => call<number>('clear_unreferenced_credentials');
 export const deleteServer = (id: string) => call<void>('delete_server', { id });
@@ -340,8 +354,11 @@ type AiEventBody =
   | { type: 'ask'; requestId: string; toolCallId: string; questions: Array<{ question: string; options?: string[]; multi?: boolean }> }
   /** confirm 工具（通用是非确认）：单一问题 + 确认/取消，经 aiRespondConfirm 回执布尔 */
   | { type: 'confirm'; requestId: string; toolCallId: string; question: string }
-  | { type: 'actionStart'; toolCallId: string; tool: string; args: Record<string, unknown> }
-  | { type: 'actionEnd'; toolCallId: string; tool: string; isError: boolean; result: string }
+  | { type: 'actionStart'; toolCallId: string; tool: string; args: Record<string, unknown>;
+      mcpServer?: string; parentToolCallId?: string | null; toolShort?: string }
+  | { type: 'actionEnd'; toolCallId: string; tool: string; isError: boolean; result: string;
+      mcpServer?: string; parentToolCallId?: string | null; toolShort?: string;
+      calls?: McpCodemodeCall[] | null }
   /** 后端暂存队列完整快照；items 顺序即后续 steering 投递顺序。 */
   | { type: 'stagedQueue'; items: AiStagedItem[] }
   /** steering 已作为真正的 user 消息进入 pi；message 为入队时保存的完整富引用消息。 */

@@ -16,6 +16,7 @@ import type { AppState, LlmConfig, SearchProvider, Settings as AppSettings, Them
 import { CredentialsPanel } from './CredentialsPanel';
 import { BrowserPanel } from './BrowserPanel';
 import { EnvVarPanel } from './EnvVarPanel';
+import { McpPanel } from './McpPanel';
 import './EnvVarPanel.css';
 import { getMcpStatus, getState, openDialog, saveSettings, setMcpPort, setTheme } from '../../api';
 import { toast } from '../../ui';
@@ -83,13 +84,14 @@ interface McpStatusLine {
   cls: string;
 }
 
-/** 左侧导航分类：MCP 是 AIShell 作为服务端供外部工具接入，归功能特性；快捷键页只读。 */
-type SettingsPage = 'features' | 'appearance' | 'shortcuts' | 'api' | 'credentials' | 'env' | 'browser';
+/** 左侧导航分类：「功能特性」内的 MCP 服务是 AIShell 对外服务端；独立「MCP」页管理接入第三方 MCP 服务；快捷键页只读。 */
+type SettingsPage = 'features' | 'appearance' | 'shortcuts' | 'api' | 'credentials' | 'env' | 'browser' | 'mcp';
 
 const SETTINGS_NAV: { id: SettingsPage; label: string; icon: IconName }[] = [
   { id: 'features', label: '功能特性', icon: 'zap' },
   { id: 'credentials', label: '凭据库', icon: 'key' },
   { id: 'env', label: '环境变量设置', icon: 'terminal' },
+  { id: 'mcp', label: 'MCP', icon: 'server' },
   { id: 'appearance', label: '外观', icon: 'monitor' },
   { id: 'shortcuts', label: '快捷键', icon: 'key' },
   { id: 'api', label: 'API 接口', icon: 'plug' },
@@ -395,6 +397,7 @@ export function Settings({ params }: { params: URLSearchParams }): JSX.Element {
             <CredentialsPanel initialState={appState} onChanged={(next) => { dbRef.current = next; setAppState(next); }} />
           )}
           {page === 'env' && <EnvVarPanel />}
+          {page === 'mcp' && <McpPanel />}
           {page === 'browser' && (
             <BrowserPanel initialState={appState} onChanged={(next) => { dbRef.current = next; setAppState(next); }} />
           )}

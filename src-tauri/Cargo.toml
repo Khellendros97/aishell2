@@ -83,7 +83,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Windows 专属依赖必须在此门控（依赖方责任），否则 mac 构建会把 windows-* 拉进编译图
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 tauri-winrt-notification = "0.7"
 
 # 离线 vendor：hyper 的 server feature 依赖 crates.io 的 httpdate，构建环境无外网时

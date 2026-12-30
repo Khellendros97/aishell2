@@ -8,6 +8,7 @@ pub mod browser;
 pub mod command_history;
 pub mod dashboard;
 pub mod mcp;
+pub mod mcp_client;
 pub mod notes;
 pub mod notify;
 pub mod pcap;
@@ -242,6 +243,7 @@ pub fn run() {
             app.manage(store.clone());
             app.manage(ssh.clone());
             app.manage(terms);
+            let _ = mcp_client::sync_runtime_files(&store, &ai.agent_dir);
             app.manage(ai.clone());
             app.manage(staging);
             app.manage(mcp.clone());
@@ -332,6 +334,13 @@ pub fn run() {
             store::set_server_pinned,
             store::save_db_connection,
             store::delete_db_connection,
+            mcp_client::mcp_client_list,
+            mcp_client::mcp_client_save,
+            mcp_client::mcp_client_delete,
+            mcp_client::mcp_client_set_enabled,
+            mcp_client::mcp_client_set_auto_approve,
+            mcp_client::mcp_client_test,
+            mcp_client::mcp_client_import_json,
             mcp::mcp_set_device,
             mcp::mcp_set_port,
             mcp::mcp_status,

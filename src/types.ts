@@ -224,6 +224,95 @@ export interface AiActionRecord {
   textLen?: number;
   /** 到达序号(同一 textLen 下与工具行按到达先后排序);旧记录无此字段 */
   seq?: number;
+  /** 第三方 MCP 展示名（mcp__ 与 codemode 卡展示用）；旧记录无此字段 */
+  mcpServer?: string;
+  /** mcp__<key>__<tool> 中的纯工具名 */
+  toolShort?: string;
+  /** 嵌套在 codemode 内的调用：指向外层 codemode 的 toolCallId */
+  parentToolCallId?: string;
+  /** 脱敏后的格式化参数 JSON（MCP 卡折叠展示用） */
+  argsText?: string;
+  /** MCP 工具/codemode 结果正文（脱敏、截断后） */
+  mcpResult?: string;
+  /** codemode 原始 JS 代码（折叠展示） */
+  codemodeJs?: string;
+  /** codemode 执行结束回传的内层调用摘要（嵌套卡未收齐时兜底） */
+  codemodeCalls?: McpCodemodeCall[];
+  /** 执行耗时毫秒（codemode 内层调用摘要提供时写入） */
+  durationMs?: number;
+}
+
+/** codemode details.calls 单条内层调用摘要 */
+export interface McpCodemodeCall {
+  id: string;
+  name: string;
+  args?: string;
+  status?: string;
+  durationMs?: number;
+  error?: string;
+}
+
+/** 第三方 MCP 服务器：环境变量 / Header 元数据（值只存 keyring，不回前端） */
+export interface McpSecretMeta {
+  name: string;
+  hasValue: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  /** pi mcp.json 与工具前缀的稳定 key（srv + 12 hex） */
+  key: string;
+  name: string;
+  kind: 'stdio' | 'http';
+  enabled: boolean;
+  /** Agent 模式下对非只读工具自动放行（默认 true）；只读工具一律放行 */
+  autoApprove: boolean;
+  exposure: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  timeout: number;
+  env: McpSecretMeta[];
+  headers: McpSecretMeta[];
+}
+
+export interface McpSecretInput {
+  name: string;
+  value?: string | null;
+}
+
+export interface McpServerInput {
+  id?: string | null;
+  name: string;
+  kind: 'stdio' | 'http';
+  enabled: boolean;
+  autoApprove: boolean;
+  exposure: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  timeout: number;
+  env: McpSecretInput[];
+  headers: McpSecretInput[];
+}
+
+export interface McpProbeCache {
+  status: 'connected' | 'failed';
+  tools: string[];
+  error?: string | null;
+  testedAtMs: number;
+}
+
+export interface McpServerItem {
+  config: McpServerConfig;
+  probe?: McpProbeCache | null;
+}
+
+export interface McpImportOutcome {
+  imported: string[];
+  errors: string[];
 }
 
 /** 非受控工具活动行记录（read/grep 等轻量工具行，随 assistant 消息持久化用于回合后折叠摘要明细） */

@@ -73,6 +73,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
@@ -401,8 +402,13 @@ export default function (pi: ExtensionAPI) {
 			case "staging_clear":
 				return { action: "staging_clear", intent: "清理暂存区无变更条目", summary: "staging_clear：接受并清除远端现状与首次快照一致的条目" };
 
-			default:
+			default: {
+				if (tool.startsWith("mcp__")) {
+					const info = mcpToolDisplay(tool);
+					return { action: tool, intent: "调用第三方 MCP 工具 " + info.label, summary: summarizeMcpArgs(input) };
+				}
 				return { action: tool, intent: "执行操作", summary: "" };
+			}
 		}
 	}
 
@@ -718,8 +724,25 @@ export default function (pi: ExtensionAPI) {
 				}
 				return undefined;
 			}
-			default:
+			case "tool_search":
+			case "codemode":
+				// 外层元工具放行：tool_search 只检索工具描述；codemode 内层调用逐个经 tool_call 钩子校验与审批
+				return undefined;
+			default: {
+				if (tool.startsWith("mcp__")) {
+					const key = mcpKeyForTool(tool);
+					const entry = key ? readMcpPolicy()[key] : undefined;
+					if (!key || !entry || entry.enabled !== true) {
+						return { block: true, reason: "AIShell 权限边界：该第三方 MCP 服务未在「设置 → MCP」中启用或已被停用。" };
+					}
+					if (isMcpReadOnly(tool)) return undefined;
+					if (mode === "suggest") {
+						return { block: true, reason: `AIShell 权限边界：第三方 MCP 服务「${entry.name}」的非只读（写入或未标注）工具在仅建议模式下不可用，请切换到工作模式后重试。` };
+					}
+					return undefined;
+				}
 				return { block: true, reason: `AIShell 权限边界:工具 ${tool} 不可用。` };
+			}
 		}
 	}
 
@@ -769,6 +792,72 @@ export default function (pi: ExtensionAPI) {
 		return null;
 	}
 
+	/* ---------- 第三方 MCP 权限策略（mcp-policy.json 由 Rust 原子写出，本文件热读取） ---------- */
+	interface McpPolicyEntry { name: string; enabled: boolean; autoApprove: boolean }
+	let mcpPolicyCache: { mtimeMs: number; servers: Record<string, McpPolicyEntry> } | null = null;
+	function readMcpPolicy(): Record<string, McpPolicyEntry> {
+		try {
+			const p = path.join(process.env.PI_CODING_AGENT_DIR || cwd, "mcp-policy.json");
+			const mtimeMs = statSync(p).mtimeMs;
+			if (mcpPolicyCache && mcpPolicyCache.mtimeMs === mtimeMs) return mcpPolicyCache.servers;
+			const parsed = JSON.parse(readFileSync(p, "utf8")) as { servers?: Record<string, McpPolicyEntry> };
+			const servers = parsed && typeof parsed.servers === "object" && parsed.servers ? parsed.servers : {};
+			mcpPolicyCache = { mtimeMs, servers };
+			return servers;
+		} catch {
+			// 读取失败时若已有缓存沿用缓存（原子替换窗口），否则空表 fail-closed 拦截 mcp__ 调用
+			return mcpPolicyCache ? mcpPolicyCache.servers : {};
+		}
+	}
+	function mcpKeyForTool(tool: string): string | null {
+		if (!tool.startsWith("mcp__")) return null;
+		const rest = tool.slice(5);
+		const idx = rest.indexOf("__");
+		return idx > 0 ? rest.slice(0, idx) : null;
+	}
+	/** 只读判定：以 pi 注册的 MCP 工具注解 annotations.readOnlyHint === true 为准；查不到/未标注按非只读保守处理。 */
+	function isMcpReadOnly(tool: string): boolean {
+		try {
+			const found = pi.getAllTools().find((t) => t.name === tool) as { annotations?: { readOnlyHint?: boolean } } | undefined;
+			return found?.annotations?.readOnlyHint === true;
+		} catch {
+			return false;
+		}
+	}
+	function mcpToolDisplay(tool: string): { serverKey: string | null; shortTool: string; label: string } {
+		const key = mcpKeyForTool(tool);
+		const rest = tool.slice(5);
+		const idx = rest.indexOf("__");
+		const shortTool = idx >= 0 ? rest.slice(idx + 2) : tool;
+		const entry = key ? readMcpPolicy()[key] : undefined;
+		const serverName = entry?.name || key || "MCP";
+		return { serverKey: key, shortTool, label: `${serverName} · ${shortTool}` };
+	}
+	function redactMcpArgs(value: unknown, depth: number): unknown {
+		if (depth > 8) return "…";
+		if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactMcpArgs(v, depth + 1));
+		if (value && typeof value === "object") {
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+				const lower = k.toLowerCase();
+				if (/password|passwd|token|secret|apikey|api_key|authorization/.test(lower) || lower === "key" || lower.endsWith("_key")) {
+					out[k] = "***";
+				} else {
+					out[k] = redactMcpArgs(v, depth + 1);
+				}
+			}
+			return out;
+		}
+		return value;
+	}
+	function summarizeMcpArgs(input: Record<string, unknown>): string {
+		try {
+			const s = JSON.stringify(redactMcpArgs(input, 0));
+			return s.length > 800 ? s.slice(0, 800) + "…" : s;
+		} catch {
+			return "";
+		}
+	}
 	/* ---------- 工具调用钩子：路径/参数校验 + Agent 逐调用审批 ---------- */
 	/** trace 上报（validate 门禁拒绝等 Rust 侧不可见事件）：经 AISHELL_TRACE 桥落日志，失败静默。 */
 	function traceReport(ctx: Parameters<typeof pi.on>[1], toolCallId: string, kind: string, detail: string): void {
@@ -794,6 +883,19 @@ export default function (pi: ExtensionAPI) {
 		if (blocked) {
 			traceReport(ctx, event.toolCallId, "validate_block", `工具=${tool} 参数=${JSON.stringify(input)} 原因=${blocked.reason}`);
 			return blocked;
+		}
+		if (tool.startsWith("mcp__")) {
+			// 审批矩阵：只读一律免审（三档通用）；Suggest 非只读已在 validate 拦截；
+			// Agent 看服务器 autoApprove（true 直接放行，false 弹审批）；Yolo 一律直接放行。
+			if (isMcpReadOnly(tool) || mode === "yolo") return undefined;
+			const key = mcpKeyForTool(tool);
+			const entry = key ? readMcpPolicy()[key] : undefined;
+			if (mode === "agent" && entry && entry.autoApprove === false) {
+				if (!(await approve(ctx, tool, input, event.toolCallId))) {
+					return { block: true, reason: "用户拒绝了该 MCP 工具调用" };
+				}
+			}
+			return undefined;
 		}
 		if (mode === "agent") {
 			if (CONTROLLED_TOOLS.includes(tool)) {

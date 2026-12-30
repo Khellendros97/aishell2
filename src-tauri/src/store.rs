@@ -1217,6 +1217,12 @@ pub struct AppState {
     /// 仅保存 id 和名称；值只存 keyring 的 env:<id> 账号，不进 JSON。
     #[serde(default)]
     pub env_vars: Vec<crate::env_vars::EnvVarInfo>,
+    /// 第三方 MCP 服务接入（AIShell 作为客户端连接外部 MCP 服务）；密钥值只存 keyring，见 mcp_client.rs。
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp_client::McpServerConfig>,
+    /// 第三方 MCP 最近一次探测缓存（serverId → 状态/工具名/失败原因）；键名不与对外 MCP 服务冲突。
+    #[serde(default)]
+    pub mcp_probe: HashMap<String, crate::mcp_client::McpProbeCache>,
 }
 
 /// Xshell 扫描产物：服务器 + 其相对 Sessions 目录（空串 = 根目录未分类）。
@@ -1293,7 +1299,7 @@ fn keyring_delete(account: &str) -> Result<(), String> {
 
 /// 密钥存储后端:生产 = 系统 keyring;测试 = 内存。
 /// 单测绝不允许触碰用户真实的 Windows 凭据管理器。
-trait SecretStore: Send + Sync {
+pub(crate) trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> Result<String, String>;
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
     fn delete(&self, account: &str) -> Result<(), String>;
@@ -1444,10 +1450,10 @@ pub fn force_upsert_server(store: &Store, mut server: Server) {
 /// 线程安全（Send+Sync）：PathBuf + Mutex<AppState>。ssh/term 等模块持有 `Arc<Store>`。
 pub struct Store {
     config_dir: PathBuf,
-    state: Mutex<AppState>,
-    secrets: std::sync::Arc<dyn SecretStore>,
-    /// 环境变量的 keyring + 配置是一个跨资源事务，独立串行化避免保存/删除回滚互相覆盖。
-    env_ops: Mutex<()>,
+    pub(crate) state: Mutex<AppState>,
+    pub(crate) secrets: std::sync::Arc<dyn SecretStore>,
+    /// 环境变量与第三方 MCP 的 keyring + 配置是一个跨资源事务，独立串行化避免保存/删除回滚互相覆盖。
+    pub(crate) env_ops: Mutex<()>,
 }
 
 const STATE_FILE: &str = "aishell.json";
@@ -1758,7 +1764,7 @@ impl Store {
     }
 
     /// 用候选快照提交跨实体变更：持久化成功后才替换内存状态，失败时保持原状态。
-    fn with_candidate_state<T>(
+    pub(crate) fn with_candidate_state<T>(
         &self,
         f: impl FnOnce(&mut AppState) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -4450,6 +4456,8 @@ mod tests {
     fn sample_state() -> AppState {
         AppState {
             env_vars: vec![],
+            mcp_servers: Vec::new(),
+            mcp_probe: HashMap::new(),
             settings: Settings {
                 workspace_dir: Some("D:\\AIShellWorkspace".to_string()),
                 llm: LlmConfig::default(),

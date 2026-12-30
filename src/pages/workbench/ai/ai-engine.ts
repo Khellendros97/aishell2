@@ -241,6 +241,15 @@ const STYLE = `
 }
 .ai-action-group.collapsed .ai-action-group-body { display: none; }
 .ai-action-group-body .ai-action-card { margin: 2px 0; }
+.ai-mcp-fold { margin: 4px 0; font-size: 11.5px; color: var(--text-2); }
+.ai-mcp-fold summary { cursor: pointer; user-select: none; }
+.ai-mcp-pre { margin: 4px 0 0; padding: 6px 8px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-1); max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.ai-mcp-calls { display: flex; flex-direction: column; gap: 6px; margin: 4px 0; }
+.ai-mcp-call { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+.ai-mcp-call-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.ai-mcp-call-title { font-weight: 600; display: inline-flex; align-items: center; gap: 4px; min-width: 0; word-break: break-all; }
+.ai-mcp-call-status { font-size: 11px; color: var(--text-2); flex: none; }
+.ai-mcp-muted { font-size: 11.5px; color: var(--text-2); }
 .ai-action-group-body .ai-tool-line { margin-bottom: 0; }
 .ai-action-group-toggle {
   display: inline-flex; align-items: center; flex: none;
@@ -607,6 +616,31 @@ export interface ActionCard {
   textLen?: number;
   /** 创建序号（同 textLen 锚点的工具行/动作卡按到达先后排序；瞬时字段，不落盘） */
   seq?: number;
+  /** 第三方 MCP 展示名 */
+  mcpServer?: string;
+  /** mcp__ 工具短名 */
+  toolShort?: string;
+  /** 嵌套在 codemode 内的调用：外层 codemode toolCallId */
+  parentToolCallId?: string;
+  /** 脱敏后的参数 JSON 文本 */
+  argsText?: string;
+  /** MCP / codemode 结果正文（截断脱敏） */
+  mcpResult?: string;
+  /** codemode 原始 JS 源码 */
+  codemodeJs?: string;
+  /** codemode details.calls 摘要（内层卡兜底与耗时来源） */
+  codemodeCalls?: McpCallItem[];
+  /** 执行耗时毫秒 */
+  durationMs?: number;
+}
+
+interface McpCallItem {
+  id: string;
+  name: string;
+  args?: string;
+  status?: string;
+  durationMs?: number;
+  error?: string;
 }
 
 /** 非受控工具活动行（生成中穿插展示，回合结束后随消息持久化为折叠摘要明细） */
@@ -2176,11 +2210,19 @@ function handleEventBody(sid: string, ev: AiEvent): void {
     const p = cur;
     const existing = p.actions.get(ev.toolCallId);
     const timeoutArg = ev.args.timeoutSeconds;
+    const isMcpLike = ev.tool.startsWith('mcp__') || ev.tool === 'codemode' || !!ev.parentToolCallId;
     p.actions.set(ev.toolCallId, {
       toolCallId: ev.toolCallId,
       tool: ev.tool,
-      intent: existing?.intent ?? argsIntent(ev.tool, ev.args),
-      summary: existing?.summary ?? argsIntent(ev.tool, ev.args),
+      intent: isMcpLike ? (ev.tool === 'codemode' ? '执行 Codemode 脚本' : '') : (existing?.intent ?? argsIntent(ev.tool, ev.args)),
+      summary: isMcpLike ? '' : (existing?.summary ?? argsIntent(ev.tool, ev.args)),
+      mcpServer: ev.mcpServer || existing?.mcpServer,
+      toolShort: ev.toolShort || existing?.toolShort,
+      parentToolCallId: ev.parentToolCallId || existing?.parentToolCallId,
+      argsText: isMcpLike && ev.tool !== 'codemode' ? formatMcpArgsText(ev.args) : existing?.argsText,
+      codemodeJs: ev.tool === 'codemode' && typeof ev.args.code === 'string' ? ev.args.code : existing?.codemodeJs,
+      codemodeCalls: existing?.codemodeCalls,
+      mcpResult: existing?.mcpResult,
       command: typeof ev.args.command === 'string' ? ev.args.command : existing?.command,
       envRequest: existing?.envRequest,
       timeoutSeconds: typeof timeoutArg === 'number' && Number.isInteger(timeoutArg)
@@ -2189,7 +2231,7 @@ function handleEventBody(sid: string, ev: AiEvent): void {
       serverId: typeof ev.args.serverId === 'string' && ev.args.serverId ? ev.args.serverId : existing?.serverId,
       requestId: existing?.requestId,
       impact: existing?.impact,
-      status: project?.aiMode === 'agent' ? 'approving' : 'running',
+      status: isMcpLike ? 'running' : (project?.aiMode === 'agent' ? 'approving' : 'running'),
       textLen: existing?.textLen ?? p.text.length,
       seq: existing?.seq ?? ++toolSeq,
     });
@@ -2230,6 +2272,7 @@ function handleEventBody(sid: string, ev: AiEvent): void {
       const p = cur;
       const existing = p.actions.get(ev.toolCallId);
       p.actions.set(ev.toolCallId, {
+        ...(existing ?? { textLen: p.text.length, seq: ++toolSeq }),
         toolCallId: ev.toolCallId,
         tool: existing?.tool ?? ev.action,
         intent: ev.intent || existing?.intent || '',
@@ -2253,6 +2296,7 @@ function handleEventBody(sid: string, ev: AiEvent): void {
       const p = cur;
       const existing = p.actions.get(ev.toolCallId);
       p.actions.set(ev.toolCallId, {
+        ...(existing ?? { textLen: p.text.length, seq: ++toolSeq }),
         toolCallId: ev.toolCallId,
         tool: existing?.tool ?? ev.action,
         intent: ev.intent || existing?.intent || '',
@@ -2343,7 +2387,26 @@ function handleEventBody(sid: string, ev: AiEvent): void {
     const existing = p.actions.get(ev.toolCallId);
     if (existing) {
       existing.status = ev.isError ? 'failed' : 'succeeded';
-      existing.result = ev.isError ? (existing.envRequest ? '工具调用失败' : ev.result ? ev.result.slice(0, 2000) : undefined) : '已保存到系统凭据库';
+      const isMcpLikeEnd = existing.tool.startsWith('mcp__') || existing.tool === 'codemode' || !!ev.parentToolCallId || existing.parentToolCallId != null;
+      if (isMcpLikeEnd) {
+        existing.mcpResult = ev.result ? String(ev.result).slice(0, 4000) : undefined;
+        if (ev.mcpServer) existing.mcpServer = ev.mcpServer;
+        if (ev.toolShort) existing.toolShort = ev.toolShort;
+        if (Array.isArray(ev.calls)) {
+          existing.codemodeCalls = ev.calls;
+          for (const c of p.actions.values()) {
+            if (c.parentToolCallId !== ev.toolCallId) continue;
+            const hit = ev.calls.find((item) => item && item.id === c.toolCallId);
+            if (hit && typeof hit.durationMs === 'number') c.durationMs = hit.durationMs;
+            if (hit && hit.status === 'error' && c.status !== 'rejected') {
+              c.status = 'failed';
+              if (!c.mcpResult && hit.error) c.mcpResult = String(hit.error).slice(0, 2000);
+            }
+          }
+        }
+      } else {
+        existing.result = ev.isError ? (existing.envRequest ? '工具调用失败' : ev.result ? ev.result.slice(0, 2000) : undefined) : '已保存到系统凭据库';
+      }
       if (existing.envRequest) envRequestFinish(`${project?.id ?? ''}:${sid}`, existing);
     }
     pendingBy.set(sid, p);
@@ -2434,6 +2497,14 @@ function collectActions(p: Pending): AiActionRecord[] {
     timeoutSeconds: a.timeoutSeconds,
     textLen: a.textLen,
     seq: a.seq,
+    mcpServer: a.mcpServer,
+    toolShort: a.toolShort,
+    parentToolCallId: a.parentToolCallId,
+    argsText: a.argsText,
+    mcpResult: a.mcpResult,
+    codemodeJs: a.codemodeJs,
+    codemodeCalls: a.codemodeCalls,
+    durationMs: a.durationMs,
   }));
 }
 
@@ -3190,7 +3261,7 @@ interface StreamItem {
 function appendStreamBody(container: HTMLElement, p: Pending, sid: string): void {
   const items: StreamItem[] = [
     ...p.tools.map((t) => ({ el: toolLineEl(t), textLen: t.textLen, seq: t.seq })),
-    ...[...p.actions.values()].map((c) => ({ el: reuseCard(c, sid), textLen: c.textLen, seq: c.seq })),
+    ...[...p.actions.values()].filter((c) => !c.parentToolCallId).map((c) => ({ el: reuseCard(c, sid, [...p.actions.values()]), textLen: c.textLen, seq: c.seq })),
   ];
   const anchored = items.some((i) => i.textLen != null);
   if (!anchored) {
@@ -3221,20 +3292,38 @@ function toolLineEl(t: ToolLine): HTMLElement {
 
 /** 动作卡 DOM 复用：delta 帧渲染间卡状态不变，直接移动已有节点（低频事件重建
  *  气泡时 cardEls 已清空，此处按需重建） */
-function reuseCard(a: ActionCard, sid: string): HTMLElement {
-  let el = cardEls.get(a.toolCallId);
-  if (!el) {
-    const t = document.createElement('template');
-    t.innerHTML = renderActionCard(a);
-    el = t.content.firstElementChild as HTMLElement;
-    // 流式卡由真实 DOM 组成，创建时直绑按钮，避免 click 路径没有进入 chat 委托。
-    el.querySelector<HTMLButtonElement>('[data-act-env-request]')?.addEventListener('click', (event) => {
+function cardSignature(a: ActionCard, allActions?: readonly ActionCard[]): string {
+  const kids = a.tool === 'codemode'
+    ? (allActions ?? []).filter((x) => x.parentToolCallId === a.toolCallId).map((c) => [c.toolCallId, c.status, c.requestId, c.mcpResult, c.durationMs, c.argsText])
+    : null;
+  return JSON.stringify([a.status, a.requestId, a.summary, a.intent, a.result, a.mcpResult, a.argsText, a.codemodeJs, a.codemodeCalls, a.mcpServer, kids]);
+}
+
+function reuseCard(a: ActionCard, sid: string, allActions?: readonly ActionCard[]): HTMLElement {
+  const sig = cardSignature(a, allActions);
+  const old = cardEls.get(a.toolCallId);
+  if (old && old.dataset.mcpSig === sig) return old;
+  const t = document.createElement('template');
+  t.innerHTML = renderActionCard(a, allActions);
+  const el = t.content.firstElementChild as HTMLElement;
+  el.dataset.mcpSig = sig;
+  // 流式卡由真实 DOM 组成，创建时直绑按钮，避免 click 路径没有进入 chat 委托。
+  el.querySelector<HTMLButtonElement>('[data-act-env-request]')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openEnvRequest(sid, a.toolCallId);
+  });
+  // 卡片内嵌套子调用的批准/拒绝按钮也直接绑定（流式 body 的 click 委托可能覆盖不到动态替换节点）
+  el.querySelectorAll<HTMLButtonElement>('[data-act-approve], [data-act-reject]').forEach((btn) => {
+    btn.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
-      openEnvRequest(sid, a.toolCallId);
+      const id = btn.dataset.actApprove || btn.dataset.actReject;
+      if (id) void respondApproval(sid, id, Boolean(btn.dataset.actApprove));
     });
-    cardEls.set(a.toolCallId, el);
-  }
+  });
+  if (old?.isConnected) old.replaceWith(el);
+  cardEls.set(a.toolCallId, el);
   return el;
 }
 
@@ -3295,11 +3384,169 @@ function htmlToNodes(html: string): HTMLElement[] {
 
 /** 动作卡渲染：Agent 审批态带批准/拒绝按钮；执行中/终态/历史只读无按钮。
  *  历史动作与工具行的折叠由 renderToolGroup 整组负责，单卡不再单独折叠。 */
-function renderActionCard(a: ActionCard): string {
+function isSensitiveMcpKey(key: string): boolean {
+  const k = key.toLowerCase();
+  return ['password', 'passwd', 'token', 'secret', 'apikey', 'api_key', 'api-key', 'authorization'].some((w) => k.includes(w))
+    || k === 'key' || k.endsWith('_key') || k.endsWith('-key');
+}
+
+function redactMcpValue(v: unknown, depth = 0): unknown {
+  if (depth > 8) return '[…]';
+  if (typeof v === 'string') return v.length > 4000 ? v.slice(0, 4000) + '…' : v;
+  if (Array.isArray(v)) return v.map((x) => redactMcpValue(x, depth + 1));
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      out[k] = isSensitiveMcpKey(k) ? '***' : redactMcpValue(val, depth + 1);
+    }
+    return out;
+  }
+  return v;
+}
+
+function formatMcpArgsText(args: Record<string, unknown>): string {
+  try {
+    const text = JSON.stringify(redactMcpValue(args), null, 2);
+    return text.length > 6000 ? text.slice(0, 6000) + '\n…（已截断）' : text;
+  } catch {
+    return '';
+  }
+}
+
+function mcpCardLabel(a: { tool: string; mcpServer?: string; toolShort?: string }): string {
+  if (a.tool === 'codemode') return 'Codemode 脚本';
+  if (a.tool.startsWith('mcp__')) {
+    const rest = a.tool.slice(5);
+    const sep = rest.indexOf('__');
+    const rawKey = sep >= 0 ? rest.slice(0, sep) : '';
+    const shortTool = a.toolShort || (sep >= 0 ? rest.slice(sep + 2) : rest);
+    const srv = a.mcpServer && a.mcpServer.trim() ? a.mcpServer : (rawKey ? 'MCP 服务' : 'MCP');
+    return shortTool ? srv + ' · ' + shortTool : srv;
+  }
+  return ACTION_NAMES[a.tool] ?? a.tool;
+}
+
+function renderMcpButtonsHtml(a: ActionCard): string {
+  return a.status === 'approving' && a.requestId
+    ? `<div class="ai-action-actions">
+        <button class="btn small primary" type="button" data-act-approve="${escapeHtml(a.toolCallId)}">批准</button>
+        <button class="btn small" type="button" data-act-reject="${escapeHtml(a.toolCallId)}">拒绝</button>
+      </div>`
+    : '';
+}
+
+function fallbackCallToCard(item: McpCallItem): ActionCard {
+  const tool = item.name || '';
+  const parsedKey = tool.startsWith('mcp__') ? tool.slice(5, tool.indexOf('__', 5)) : '';
+  const shortTool = tool.startsWith('mcp__') && tool.indexOf('__', 5) > 0 ? tool.slice(tool.indexOf('__', 5) + 2) : tool;
+  const isErr = item.status === 'error' || item.status === 'failed';
+  return {
+    toolCallId: item.id,
+    tool,
+    intent: '',
+    summary: item.args || '',
+    mcpServer: parsedKey || undefined,
+    toolShort: shortTool || undefined,
+    argsText: item.args || undefined,
+    mcpResult: isErr ? (item.error || undefined) : undefined,
+    durationMs: item.durationMs,
+    status: isErr ? 'failed' : item.status === 'running' ? 'running' : 'succeeded',
+  };
+}
+
+function mcpCallStatusText(a: ActionCard): string {
+  const dur = typeof a.durationMs === 'number' && a.durationMs > 0 ? ' · ' + a.durationMs + 'ms' : '';
+  const base = a.status === 'running' ? '执行中' : (ACTION_STATUS[a.status] ?? a.status);
+  return base + dur;
+}
+
+function renderMcpChildHtml(c: ActionCard): string {
+  const cls = c.status === 'succeeded' || c.status === 'failed' || c.status === 'rejected' ? ' ' + c.status : '';
+  const lbl = mcpCardLabel(c);
+  const argFold = c.argsText
+    ? `<details class="ai-mcp-fold"${c.status === 'approving' ? ' open' : ''}><summary>参数</summary><pre class="ai-mcp-pre">${escapeHtml(c.argsText)}</pre></details>`
+    : '';
+  const out = c.mcpResult || (c.status === 'failed' ? c.summary : '');
+  const resFold = out
+    ? `<details class="ai-mcp-fold"${c.status === 'failed' ? ' open' : ''}><summary>${c.status === 'failed' ? '错误' : '结果'}</summary><pre class="ai-mcp-pre">${escapeHtml(out)}</pre></details>`
+    : '';
+  return `<div class="ai-mcp-call${cls}">
+    <div class="ai-mcp-call-head">
+      <span class="ai-mcp-call-title">${icon(c.tool.startsWith('mcp__') ? 'plug' : 'wrench')} ${escapeHtml(lbl)}</span>
+      <span class="ai-mcp-call-status">${escapeHtml(mcpCallStatusText(c))}</span>
+    </div>
+    ${argFold}${resFold}${renderMcpButtonsHtml(c)}
+  </div>`;
+}
+
+function renderCodemodeCard(a: ActionCard, allActions?: readonly ActionCard[]): string {
+  const children = (allActions ?? [])
+    .filter((x) => x.parentToolCallId === a.toolCallId)
+    .sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+  const knownIds = new Set(children.map((c) => c.toolCallId));
+  const extra = (a.codemodeCalls ?? [])
+    .filter((item) => item && item.id && !knownIds.has(item.id))
+    .map(fallbackCallToCard);
+  const allKids = [...children, ...extra];
+  const pendingKids = allKids.filter((c) => c.status === 'approving').length;
+  const statusText = pendingKids > 0
+    ? pendingKids + ' 个子调用待批准'
+    : (a.status === 'running' ? '执行中…' : (ACTION_STATUS[a.status] ?? a.status));
+  const runningSpin = a.status === 'running' || pendingKids > 0
+    ? '<span class="ai-action-spinner" role="status" aria-label="Codemode 执行中"></span>' : '';
+  const cls = a.status === 'succeeded' || a.status === 'failed' || a.status === 'rejected' ? a.status : '';
+  const callsHtml = allKids.length
+    ? `<div class="ai-mcp-calls">${allKids.map(renderMcpChildHtml).join('')}</div>`
+    : `<div class="ai-mcp-muted">${a.status === 'running' ? '脚本执行中…' : '本次脚本未发起工具调用'}</div>`;
+  const jsFold = a.codemodeJs
+    ? `<details class="ai-mcp-fold"><summary>原始 JS 代码</summary><pre class="ai-mcp-pre">${escapeHtml(a.codemodeJs)}</pre></details>`
+    : '';
+  const outFold = a.mcpResult
+    ? `<details class="ai-mcp-fold"${a.status === 'failed' ? ' open' : ''}><summary>脚本输出</summary><pre class="ai-mcp-pre">${escapeHtml(a.mcpResult)}</pre></details>`
+    : '';
+  return `<div class="ai-action-card ai-codemode-card ${cls}">
+    <div class="ai-action-head">
+      <span class="ai-action-name">${icon('terminal')} Codemode ${allKids.length ? `(${allKids.length} 次调用)` : ''}</span>
+      <span class="ai-action-status">${runningSpin}${escapeHtml(statusText)}</span>
+    </div>
+    <div class="ai-action-detail">
+      ${jsFold}${callsHtml}${outFold}${renderMcpButtonsHtml(a)}
+    </div>
+  </div>`;
+}
+
+function renderMcpToolCard(a: ActionCard): string {
+  const cls = a.status === 'succeeded' || a.status === 'failed' || a.status === 'rejected' ? ' ' + a.status : '';
+  const running = a.status === 'running';
+  const statusText = ACTION_STATUS[a.status] ?? a.status;
+  const loadingHtml = running ? '<span class="ai-action-spinner" role="status" aria-label="MCP 工具执行中"></span>' : '';
+  const argFold = a.argsText
+    ? `<details class="ai-mcp-fold"${a.status === 'approving' ? ' open' : ''}><summary>参数</summary><pre class="ai-mcp-pre">${escapeHtml(a.argsText)}</pre></details>`
+    : (a.summary ? `<div class="ai-action-intent ai-action-summary">${escapeHtml(a.summary)}</div>` : '');
+  const resFold = a.mcpResult
+    ? `<details class="ai-mcp-fold"${a.status === 'failed' ? ' open' : ''}><summary>${a.status === 'failed' ? '错误详情' : '结果'}</summary><pre class="ai-mcp-pre">${escapeHtml(a.mcpResult)}</pre></details>`
+    : '';
+  const smartHtml = a.smartReason
+    ? `<div class="ai-action-intent ai-action-smart">智能判定：${escapeHtml(a.smartReason)}</div>`
+    : '';
+  return `<div class="ai-action-card ai-mcp-card${cls}">
+    <div class="ai-action-head">
+      <span class="ai-action-name">${icon('plug')} ${escapeHtml(mcpCardLabel(a))}</span>
+      <span class="ai-action-status">${loadingHtml}${escapeHtml(statusText)}</span>
+    </div>
+    <div class="ai-action-detail">
+      ${argFold}${resFold}${smartHtml}${renderMcpButtonsHtml(a)}
+    </div>
+  </div>`;
+}
+
+function renderActionCard(a: ActionCard, allActions?: readonly ActionCard[]): string {
   if (a.envRequest) return renderEnvRequestCard(a);
   if (a.dbRequest) return renderDbRequestCard(a);
   if (a.askRequest) return renderAskCard(a);
   if (a.confirmRequest) return renderConfirmCard(a);
+  if (a.tool === 'codemode') return renderCodemodeCard(a, allActions);
+  if (a.tool.startsWith('mcp__')) return renderMcpToolCard(a);
   const isCmd = a.tool === 'run_command';
   // actionStart 后：YOLO/人工批准为 running；智能审批自动放行暂存 smart，二者都仍在执行中。
   const isCmdRunning = isCmd && (a.status === 'running' || a.status === 'smart');
@@ -3497,6 +3744,14 @@ function renderEnvHistoryAction(a: AiActionRecord): ActionCard {
     status: a.status,
     envRequest: a.envRequest,
     timeoutSeconds: a.timeoutSeconds,
+    mcpServer: a.mcpServer,
+    toolShort: a.toolShort,
+    parentToolCallId: a.parentToolCallId,
+    argsText: a.argsText,
+    mcpResult: a.mcpResult,
+    codemodeJs: a.codemodeJs,
+    codemodeCalls: a.codemodeCalls,
+    durationMs: a.durationMs,
   };
 }
 
@@ -3510,14 +3765,15 @@ function toolLineHtml(t: { label: string; count: number }): string {
  *  失败/拒绝计数在摘要右侧聚合提示；展开状态以 `<sid>:<消息ts>` 为 key 跨重渲染保持。 */
 function renderToolGroup(actions: AiActionRecord[], toolLines: AiToolLineRecord[], groupKey: string): string {
   if (!actions.length && !toolLines.length) return '';
-  const counts = collectToolSummary(actions, toolLines);
+  const topActions = actions.filter((a) => !a.parentToolCallId);
+  const counts = collectToolSummary(topActions, toolLines);
   const expanded = expandedGroups.has(groupKey);
   const summaryText = formatToolSummaryText(counts);
   const badHtml = counts.failed ? `<span class="ai-action-group-bad">${counts.failed} 失败</span>` : '';
   const warnHtml = !counts.failed && counts.rejected ? `<span class="ai-action-group-warn">${counts.rejected} 已拒绝</span>` : '';
-  const items = buildToolDetailItems(actions, toolLines)
+  const items = buildToolDetailItems(topActions, toolLines)
     .map((item) => item.kind === 'action'
-      ? renderActionCard(renderEnvHistoryAction(item.action))
+      ? renderActionCard(renderEnvHistoryAction(item.action), actions)
       : toolLineHtml(item.line))
     .join('');
   return `<div class="ai-action-group${expanded ? '' : ' collapsed'}" data-group-key="${escapeHtml(groupKey)}">
@@ -3654,7 +3910,7 @@ function renderPending(p: Pending): HTMLElement {
   /* 工具行与动作卡合并为时序条目（同锚点/无文本时按到达序号排序） */
   const items: StreamItem[] = [
     ...p.tools.map((t) => ({ html: toolLineHtml(t), textLen: t.textLen, seq: t.seq })),
-    ...[...p.actions.values()].map((a) => ({ html: renderActionCard(a), textLen: a.textLen, seq: a.seq })),
+    ...[...p.actions.values()].filter((a) => !a.parentToolCallId).map((a) => ({ html: renderActionCard(a, [...p.actions.values()]), textLen: a.textLen, seq: a.seq })),
   ];
   if (p.phase === 'typing' || (p.phase === 'stream' && !p.text)) {
     const headItems = items.slice().sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
