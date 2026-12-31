@@ -1,4 +1,4 @@
-# 桌面端云端构建：macOS（arm64/x64）+ Windows（x64）。
+# 桌面端云端构建：质量门（tsc/cargo test/clippy/版本一致）+ macOS（arm64/x64）+ Windows（x64）。
 # 手动触发（Actions → build-desktop → Run workflow）：只产 Artifacts（需登录下载，90 天有效）。
 # 推送 v* tag：额外由 publish-release 汇总安装包挂到同名 GitHub Release（任何人免登录可下载）。
 # 签名/公证（可选）：在仓库 Secrets 配置 APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD /
@@ -18,7 +18,47 @@ permissions:
   contents: write
 
 jobs:
+  # 质量门：tsc / cargo test / clippy -D warnings / 版本一致性（与云分支一致）
+  quality:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - run: npm ci
+
+      # quality 门同样要跑 cargo test：pi/git/python 三个资源都不入库（pysdk 入库无需拉），
+      # Windows 上 tauri.windows.conf.json 的 resources 含 git-portable/python-embed，
+      # 缺了 tauri-build 会因 resource path 不存在而失败。构建走的 beforeBuildCommand
+      # 里才会拉，此处与「拉齐后再跑 test」一致地先拉取（幂等；git 资源另在 scripts/fetch-git.mjs）。
+      - run: npm run fetch-pi && npm run fetch-git && npm run fetch-python
+
+      # 版本一致性（tag 构建额外校验与 tag 相同；ref 经 env 传入避免 shell 注入）
+      - name: 校验版本一致（含 tag）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: node scripts/check-versions.mjs --expect "${REF_NAME#v}"
+
+      - name: 校验版本一致
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: node scripts/check-versions.mjs
+
+      - run: npx tsc --noEmit
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
   build-macos:
+    needs: quality
     strategy:
       fail-fast: false
       matrix:
@@ -146,6 +186,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    needs: quality
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
