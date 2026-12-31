@@ -695,3 +695,42 @@ export const onDashboardProgress = (cb: (projectId: string, spec: DashboardSpec)
 /** 仪表盘变更通知（AI dashboard_reload 成功后广播，面板据此即时刷新；备忘录保存不广播） */
 export const onDashboardChanged = (cb: (projectId: string) => void): Promise<UnlistenFn> =>
   listen<{ projectId: string }>('dashboard:changed', (e) => cb(e.payload.projectId));
+
+/* ---------------- 第三方网站托管导入（managed_import_*） ---------------- */
+import type {
+  ApplyImportRequest, ApplyImportResult, ManagedFirstRunStatus,
+  ManagedImportIncoming, ManagedImportPreview,
+} from './types';
+
+/** 取走冷启动积压的待处理深链请求（与事件流按 nonce 去重） */
+export const managedImportTakeIncoming = () =>
+  call<ManagedImportIncoming[]>('managed_import_take_incoming', {});
+
+/** 查询首配向导状态（工作区是否已配、是否已保存 API Key） */
+export const managedImportFirstRunStatus = () =>
+  call<ManagedFirstRunStatus>('managed_import_first_run_status', {});
+
+/** 确认来源并拉取导入预览（trust=true 表示信任该来源，下次唤起免来源确认） */
+export const managedImportConfirmSource = (nonce: string, trust: boolean) =>
+  call<ManagedImportPreview>('managed_import_confirm_source', { nonce, trust });
+
+/** 提交用户确认的导入选择，执行服务器与 Skill 导入 */
+export const managedImportApply = (request: ApplyImportRequest) =>
+  call<ApplyImportResult>('managed_import_apply', { request });
+
+/** 订阅网站深链唤起事件（payload 为单个 ManagedImportIncoming） */
+export const onManagedImportIncoming = (cb: (item: ManagedImportIncoming) => void): Promise<UnlistenFn> =>
+  listen<ManagedImportIncoming>('managed-import:incoming', (e) => cb(e.payload));
+
+/** 订阅深链解析/唤起失败事件（payload 兼容 string 或 { message: string }） */
+export const onManagedImportIncomingError = (cb: (message: string) => void): Promise<UnlistenFn> =>
+  listen<unknown>('managed-import:incoming-error', (e) => {
+    const p = e.payload;
+    if (typeof p === 'string' && p.trim()) {
+      cb(p);
+    } else if (p && typeof p === 'object' && typeof (p as { message?: unknown }).message === 'string' && (p as { message: string }).message.trim()) {
+      cb((p as { message: string }).message);
+    } else {
+      cb('网站托管导入唤起失败，请回到来源网站重新点击按钮');
+    }
+  });

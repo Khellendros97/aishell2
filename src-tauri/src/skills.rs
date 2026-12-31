@@ -409,7 +409,7 @@ fn scope_block(scope: &[String], nl: &str) -> Result<String, String> {
 }
 
 /// 文本级替换/插入 frontmatter 顶层 `scope` 序列；缺失时插到结束分隔线之前。其余字节不变。
-fn set_scope_text(fm: &str, scope: &[String], nl: &str) -> Result<String, String> {
+pub(crate) fn set_scope_text(fm: &str, scope: &[String], nl: &str) -> Result<String, String> {
     let effective: Vec<String> = if scope.is_empty() {
         vec!["all".to_string()]
     } else {

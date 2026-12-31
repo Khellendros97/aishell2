@@ -42,5 +42,12 @@
         "language": "zh-CN"
       }
     }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["aishell"]
+      }
+    }
   }
 }

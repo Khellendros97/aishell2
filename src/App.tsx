@@ -7,11 +7,13 @@
  * - 换项目才销毁重建(key 变更触发整树卸载 → Workbench 卸载清理关闭全部标签);
  * - 装载失败(无项目/后端异常,Workbench 已自行导航离开)或装载期间离开路由 → 销毁实例。
  * 与后端接口点:监听 api.ts 的 config:changed，将 Python SDK 导入结果分发给欢迎页和工作台面板。
+ * 第三方网站托管导入：主窗口（非 /ai-window）在保活容器同级挂载 <ManagedImportHost />，统一承接深链与首配向导。
  */
 import { useEffect, useState } from 'react';
 import { onConfigChanged } from './api';
 import { useHashRoute } from './shared/useHashRoute';
 import { wbEvents } from './stores/workbench';
+import { ManagedImportHost } from './components/managedImport/ManagedImportHost';
 import { Topbar } from './components/Topbar';
 import { Welcome } from './pages/welcome/Welcome';
 import { Settings } from './pages/settings/Settings';
@@ -113,6 +115,8 @@ export default function App(): JSX.Element {
           </div>
         )
       ) : null}
+      {/* 第三方网站托管导入 Host：与保活工作台同级挂载，离开工作台页也能弹出；AI 分离窗口不渲染 */}
+      {route.name !== '/ai-window' ? <ManagedImportHost /> : null}
     </>
   );
 }

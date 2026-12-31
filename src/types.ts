@@ -993,3 +993,92 @@ export interface DashboardRender {
   error: string | null;
   refreshedAt: number;
 }
+
+/* ---------------- 第三方网站托管导入（managed_import_*） ---------------- */
+
+/** 网站深链唤起的待处理导入请求（nonce 用于去重与确认来源） */
+export interface ManagedImportIncoming {
+  nonce: string;
+  origin: string;
+  isHttp: boolean;
+  trusted: boolean;
+}
+
+/** 首配向导状态（needsWizard = !workspaceConfigured || !hasLlmApiKey） */
+export interface ManagedFirstRunStatus {
+  workspaceConfigured: boolean;
+  hasLlmApiKey: boolean;
+  needsWizard: boolean;
+}
+
+export interface ManagedImportPreviewServer {
+  externalId: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: 'password' | 'key' | 'publickey';
+  isBastion: boolean;
+  bastionExternalId: string | null;
+  tags: string[];
+  status: 'new' | 'update' | 'deleted_local';
+  hasSavedPassword: boolean;
+  bastionName: string | null;
+}
+
+export interface ManagedImportPreviewSkill {
+  externalId: string;
+  name: string;
+  version: string | null;
+  kind: 'markdown' | 'zip';
+  scope: string[];
+  status: 'new' | 'update_clean' | 'conflict_local_modified' | 'conflict_existing';
+}
+
+export interface ManagedImportPreview {
+  sessionId: string;
+  origin: string;
+  isHttp: boolean;
+  externalProjectId: string;
+  projectName: string;
+  description: string | null;
+  existingProjectId: string | null;
+  servers: ManagedImportPreviewServer[];
+  skills: ManagedImportPreviewSkill[];
+}
+
+export interface ApplyServerChoice {
+  externalId: string;
+  include: boolean;
+  restore: boolean;
+  name: string;
+  host: string;
+  username: string;
+  port: number;
+  authType: 'password' | 'key' | 'publickey';
+  keyPath: string;
+  /** 留空传 null（密码只存内存 state，导入完成或取消后丢弃，不持久化） */
+  password: string | null;
+}
+
+export interface ApplySkillChoice {
+  externalId: string;
+  selected: boolean;
+}
+
+export interface ApplyImportRequest {
+  sessionId: string;
+  projectName: string;
+  servers: ApplyServerChoice[];
+  skills: ApplySkillChoice[];
+}
+
+export interface ApplyImportResult {
+  projectId: string;
+  projectName: string;
+  importedServers: number;
+  updatedServers: number;
+  skippedServers: string[];
+  importedSkills: string[];
+  skippedSkills: string[];
+}

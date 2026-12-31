@@ -9,6 +9,7 @@ pub mod command_history;
 pub mod dashboard;
 pub mod mcp;
 pub mod mcp_client;
+pub mod managed_import;
 pub mod notes;
 pub mod notify;
 pub mod pcap;
@@ -36,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_deep_link::DeepLinkExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// 打开 DevTools：浏览器快捷键（含 F12）已被禁用，前端监听 F12 调此命令。
@@ -121,6 +123,21 @@ pub(crate) fn exit_cleanup_if_last_window(app: &tauri::AppHandle, dying_label: &
 
 pub fn run() {
     tauri::Builder::default()
+        // 单实例必须最先注册：二次启动（如网页点击 aishell:// 深链）时由首个实例接管票据并聚焦窗口。
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let links: Vec<String> = args
+                .into_iter()
+                .filter(|arg| managed_import::is_deep_link_url(arg))
+                .collect();
+            if links.is_empty() {
+                managed_import::focus_main_window(app);
+            } else {
+                for url in links {
+                    managed_import::handle_deep_link(app, &url);
+                }
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         // 内置浏览器自行接管 target=_blank / window.open；全局注入会让远程子 webview
         // 误调 opener IPC 并被 ACL 拒绝。显式 openUrl 命令仍由插件提供。
         .plugin(
@@ -297,6 +314,25 @@ pub fn run() {
             app.manage(tray::TrayState::default());
             if let Err(e) = tray::sync(app.handle(), store.settings().close_to_tray) {
                 eprintln!("创建系统托盘失败（关闭窗口最小化到托盘不可用）: {e}");
+            }
+            // 第三方网站托管导入：托管深链状态与协议回调。
+            app.manage(managed_import::ManagedImportManager::default());
+            let deep_link_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    managed_import::handle_deep_link(&deep_link_handle, url.as_str());
+                }
+            });
+            #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
+            if let Err(e) = app.deep_link().register_all() {
+                eprintln!("注册 aishell:// 深链协议失败（不影响正常使用）: {e}");
+            }
+            // 冷启动通过 aishell:// 协议拉起时，argv 中的深链参数在此入队（ticket 不打印日志），
+            // 前端挂载后通过 managed_import_take_incoming 主动拉取，不依赖 setup 阶段事件送达。
+            for arg in std::env::args() {
+                if managed_import::is_deep_link_url(&arg) {
+                    managed_import::handle_deep_link(app.handle(), &arg);
+                }
             }
             Ok(())
         })
@@ -476,6 +512,10 @@ pub fn run() {
             browser::browser_history_add,
             browser::browser_history_list,
             browser::browser_set_favorites,
+            managed_import::managed_import_take_incoming,
+            managed_import::managed_import_first_run_status,
+            managed_import::managed_import_confirm_source,
+            managed_import::managed_import_apply,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
